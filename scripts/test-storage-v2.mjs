@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -154,11 +154,44 @@ test("deleted and recreated documents reject stale versions and keep legacy malf
   assert.throws(() => repo.changeDocuments({ actor, changes: [{ ...text(key, "Stale"), version: previous.version }] }), { status: 409 });
 });
 
+test("custom Bot directory needs an explicit database path when the standard database already exists", (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "yotile-storage-home-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.mock.method(os, "homedir", () => home);
+  const standardRoot = path.join(home, ".yotile/bots");
+  const customRoot = path.join(home, "custom/bots");
+  const localStateFile = path.join(home, "local.json");
+  const key = "SHARED.md";
+  for (const { env, basename, option } of [
+    { env: {}, basename: "yotile.db", option: "YOTILE_BOTS_DB_PATH" },
+    { env: { YOTILE_BOTS_MODE: "agent", YOTILE_BOTS_HUB_URL: "http://127.0.0.1:1", YOTILE_BOTS_HUB_TOKEN: randomBytes(32).toString("base64url") },
+      basename: "hub-cache.db", option: "YOTILE_BOTS_CACHE_PATH" },
+  ]) {
+    const filename = path.join(path.dirname(standardRoot), basename);
+    const standard = createStorageRuntime({ publicRoot: standardRoot, localStateFile, env });
+    try {
+      assert.equal(standard.filename, filename);
+    } finally { standard.syncEngine.close(); }
+    const repo = new Repository(new SQLiteAdapter(filename));
+    try { repo.changeDocuments({ actor, changes: [text(key, basename)] }); }
+    finally { repo.close(); }
+
+    assert.throws(() => createStorageRuntime({ publicRoot: customRoot, localStateFile, env }),
+      { status: 409, message: new RegExp(option) });
+    assert.equal(fs.existsSync(path.join(path.dirname(customRoot), basename)), false);
+    const explicit = createStorageRuntime({ publicRoot: customRoot, localStateFile, env: { ...env, [option]: filename } });
+    try {
+      assert.equal(explicit.filename, filename);
+      assert.equal(Buffer.from(explicit.repo.getDocument(key).content).toString(), basename);
+    } finally { explicit.syncEngine.close(); }
+  }
+});
+
 test("startup keeps an unmigrated source untouched and commits a receipt if projection fails", async (t) => {
   const { temp, botsDir, filename, repo } = fixture(t);
-  const other = path.join(temp, "missing.db");
+  const other = path.join(path.dirname(botsDir), "yotile.db");
   const localStateFile = path.join(temp, "local.json");
-  assert.throws(() => createStorageRuntime({ publicRoot: botsDir, localStateFile, env: { YOTILE_BOTS_DB_PATH: other } }), { status: 409 });
+  assert.throws(() => createStorageRuntime({ publicRoot: botsDir, localStateFile, env: {} }), { status: 409 });
   assert.equal(fs.existsSync(other), false);
   importFromTree(repo, botsDir);
   const runtime = createStorageRuntime({ publicRoot: botsDir, localStateFile, env: { YOTILE_BOTS_DB_PATH: filename } });

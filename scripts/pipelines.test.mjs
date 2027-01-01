@@ -401,6 +401,8 @@ test('CLI accepts once and an in-memory config mapping, emitting counts instead 
   const f = await fixture(t);
   const n = network({ messages: [] });
   const lines = [];
+  const database = new SQLiteAdapter(join(f.yotile, 'yotile.db'));
+  database.close();
   const result = await main(['--once', '--dry-run', '--lookback-hours', '24', '--config', f.file], {
     ...f.dependencies, ...n, configOverride: f.raw, output: (line) => lines.push(line),
   });
@@ -411,7 +413,7 @@ test('CLI accepts once and an in-memory config mapping, emitting counts instead 
 
 test('CLI dispatches a handoff to the existing local Bot conversation and records its receipt', async (t) => {
   const f = await fixture(t);
-  const env = { ...f.dependencies.env, YOTILE_BOTS_STORAGE: 'sqlite', YOTILE_BOTS_T3_DB_PATH: f.dbPath,
+  const env = { ...f.dependencies.env, YOTILE_BOTS_T3_DB_PATH: f.dbPath,
     YOTILE_BOTS_DB_PATH: join(f.home, 'yotile.db') };
   const repository = new Repository(new SQLiteAdapter(env.YOTILE_BOTS_DB_PATH));
   t.after(() => repository.close());

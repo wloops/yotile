@@ -129,8 +129,8 @@ async function run() {
   const mode = sqliteMode();
   if (mode === "agent" || mode === "snapshot-follower") fail(403, "Governance requires the authoritative local database");
   const env = { ...process.env, YOTILE_BOTS_MODE: "standalone", ...(args["db-path"] ? { YOTILE_BOTS_DB_PATH: args["db-path"] } : {}) };
-  if (command === "list-projects") return { projects: listProjects(sqlitePath("standalone", env)) };
   const publicRoot = path.resolve(args["bots-dir"] ?? process.env.YOTILE_BOTS_DIR ?? path.join(os.homedir(), ".yotile/bots"));
+  if (command === "list-projects") return { projects: listProjects(sqlitePath("standalone", env, publicRoot)) };
   const localStateFile = path.resolve(process.env.YOTILE_BOTS_LOCAL_STATE ?? path.join(path.dirname(publicRoot), "local.json"));
   const local = fs.existsSync(localStateFile) ? JSON.parse(fs.readFileSync(localStateFile, "utf8")) : {};
   const ledger = local.memoryV1?.readMode === "project" ? local.memoryV1.ledger ?? [] : [];

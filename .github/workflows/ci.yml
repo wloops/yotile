@@ -78,5 +78,4 @@ jobs:
           scripts/smoke-memory-live-preview.mjs
           scripts/smoke-memory-semantic.mjs
           scripts/smoke-migration-ops.mjs
-          scripts/smoke-sync-projects.mjs
           scripts/smoke-unified-search.mjs

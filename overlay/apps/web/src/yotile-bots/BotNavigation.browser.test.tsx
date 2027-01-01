@@ -231,17 +231,13 @@ let sidebarBots: Bot[] = [bot];
 let sidebarRooms: RoomDetail[] = [demoRoom];
 const disabledSync: SyncStatus = {
   enabled: false,
-  autoSync: false,
-  remote: "",
   state: "idle",
   lastError: null,
   lastSyncAt: null,
 };
 let sidebarSync = disabledSync;
+let sidebarStorageMode: "standalone" | "agent" | undefined;
 const quickSync = vi.fn<() => Promise<SyncStatus>>();
-const configureSync = vi.fn(() => {
-  throw new Error("Unexpected sync configuration write");
-});
 const globalDoc = { path: "/fixture/SHARED.md", content: "全局规则", revision: "global-rev" };
 const saveGlobalDoc = vi.fn(async (body: { content: string; revision?: string }) => ({
   ...globalDoc,
@@ -307,7 +303,7 @@ vi.mock(import("./client"), async (original) => ({
   ...(await original()),
   roomEventStream: vi.fn(async () => new Response(null, { status: 404 })),
   useBots: () => ({ root: "/fixture", bots: sidebarBots, spaces: sidebarSpaces, error: null,
-    ...(focusEnabled && { storageMode: "agent" as const }) }),
+    ...(focusEnabled ? { storageMode: "agent" as const } : sidebarStorageMode ? { storageMode: sidebarStorageMode } : {}) }),
   botRequest: async (...args: Parameters<typeof import("./client").botRequest>) =>
     args[1].includes("/thread-focus") || (focusEnabled && args[1] === "/projects?includeArchived=1")
       ? readFocus(...args) : (await original()).botRequest(...args),
@@ -319,7 +315,6 @@ vi.mock(import("./client"), async (original) => ({
   createSpace: (...args: Parameters<typeof createSpaceDoc>) => createSpaceDoc(...args),
   getSyncStatus: async () => sidebarSync,
   triggerSync: () => quickSync(),
-  configureSync: () => configureSync(),
   refreshBots: async () => {},
   refreshDeviceIdentity: async () => {},
   getMemoryOverview: async () => ({
@@ -1642,7 +1637,7 @@ it("edits remote focus and keeps local and remote session badges independent", a
     await expect.element(popup.getByText("不注入任何项目上下文", { exact: true })).toBeVisible();
     await none.click();
     await expect.element(button("不关联项目")).toBeVisible();
-    await button("远端讨论").click();
+    await screen.getByTitle("远端讨论", { exact: true }).click();
     await expect.element(remoteRow).toHaveAttribute("aria-current", "page");
     await expect.element(remoteRow.getByText("不关联项目", { exact: true })).toBeVisible();
     await expect.element(menu.getByText("本机项目", { exact: true })).toBeVisible();
@@ -1650,7 +1645,7 @@ it("edits remote focus and keeps local and remote session badges independent", a
     await button("不关联项目").click();
     await popup.getByRole("button", { name: /自动识别/ }).click();
     await expect.element(button("自动")).toBeVisible();
-    await button("远端讨论").click();
+    await screen.getByTitle("远端讨论", { exact: true }).click();
     await expect.element(menu.getByRole("button", { name: "远端讨论", exact: true })).toBeVisible();
     await remoteRow.click();
     await button("自动").click();
@@ -1705,12 +1700,12 @@ it("edits remote focus and keeps local and remote session badges independent", a
     readFocus.mockImplementationOnce(() => retry.promise);
     const readCount = readFocus.mock.calls.length;
     await act(async () => { put.resolve(delayed); });
-    await expect.element(popup).not.toBeInTheDocument();
+    await expect.element(button("项目已失权")).toHaveAttribute("aria-expanded", "false");
     expect(readFocus).toHaveBeenCalledTimes(readCount + 1);
     expect(readFocus).toHaveBeenLastCalledWith(bot.id, "/" + bot.id + "/thread-focus?environmentId=" + laptop);
     await expect.element(button("项目已失权")).toBeVisible();
     await expect.element(button("远端项目")).not.toBeInTheDocument();
-    await button("远端讨论").click();
+    await screen.getByTitle("远端讨论", { exact: true }).click();
     await expect.element(remoteRow.getByText("项目已失权", { exact: true })).toBeVisible();
     await expect.element(remoteRow.getByText("远端项目", { exact: true })).not.toBeInTheDocument();
     await act(async () => {
@@ -2258,7 +2253,8 @@ it("changes the mixed sidebar view at narrow widths without losing names, filter
     archived: true,
   };
   sidebarBots = [hiddenBot, longBot];
-  sidebarSync = { ...disabledSync, enabled: true, remote: "fixture-only" };
+  sidebarSync = { ...disabledSync, enabled: true };
+  sidebarStorageMode = "agent";
   sidebarRooms = [longRoom, archived];
   sidebarSpaces = [workSpace, personalSpace];
   localStorage.removeItem(key);
@@ -2465,104 +2461,40 @@ it("changes the mixed sidebar view at narrow widths without losing names, filter
     sidebarRooms = [demoRoom];
     sidebarSpaces = [];
     sidebarSync = disabledSync;
+    sidebarStorageMode = undefined;
     localStorage.removeItem(key);
     await replaceShells(original);
   }
 });
 
-it("runs sidebar quick sync once without saving configuration and links to the error details", async () => {
-  const style = document.createElement("style");
-  style.textContent = appStyles;
-  document.head.append(style);
-  using styles = { [Symbol.dispose]: () => style.remove() };
-  localStorage.removeItem(sidebarPreferenceKey);
-  quickSync.mockReset();
-  configureSync.mockClear();
-  const enabled: SyncStatus = { ...disabledSync, enabled: true, remote: "fixture-only" };
-  const syncInFlight = Promise.withResolvers<SyncStatus>();
-  quickSync.mockReturnValue(syncInFlight.promise);
+it("offers a single in-flight refresh for a SQLite Agent", async () => {
+  const enabled: SyncStatus = { ...disabledSync, enabled: true };
+  const pending = Promise.withResolvers<SyncStatus>();
+  quickSync.mockReturnValue(pending.promise);
+  sidebarStorageMode = "standalone";
   try {
     await using screen = await render(<YotileBotsSidebarSection />);
     const more = screen.getByRole("button", { name: "更多 Bot 与群聊操作" });
     const direct = page.getByRole("menuitem", { name: "立即同步" });
-    const settings = page.getByRole("menuitem", { name: "存储与多设备同步" });
-    const dialog = page.getByRole("dialog", { name: "多机自动同步（Git）" });
-    const close = () => dialog.getByRole("button", { name: "关闭", exact: true }).click();
     await more.click();
-    await expect.element(settings).toBeVisible();
+    await expect.element(page.getByRole("menuitem", { name: "存储与多设备同步" })).toBeVisible();
     await expect.element(direct).not.toBeInTheDocument();
-    await settings.click();
-    await expect.element(dialog.getByText("未启用", { exact: true })).toBeVisible();
-    await expect
-      .element(page.getByRole("dialog", { name: "共享记忆与领域" }))
-      .not.toBeInTheDocument();
-    await close();
-    sidebarBots = Array.from({ length: 36 }, (_, i) => ({
-      ...bot,
-      id: `bot-${i}`,
-      name: `导航助理 ${String(i + 1).padStart(2, "0")}`,
-    }));
-    await screen.rerender(<YotileBotsSidebarSection />);
-    sidebarSync = { ...enabled, state: "syncing" };
-    await more.click();
-    await expect
-      .element(page.getByRole("menuitem", { name: "同步中…" }))
-      .toHaveAttribute("aria-disabled", "true");
-    expect(quickSync).not.toHaveBeenCalled();
-    await userEvent.keyboard("{ArrowDown}{End}");
-    const lastBot = page.getByRole("menuitemcheckbox", { name: "导航助理 36", exact: true });
-    await expect.element(lastBot).toHaveFocus();
-    const scrollArea = page.getByRole("menu").element().firstElementChild!;
-    expect(scrollArea.scrollHeight).toBeGreaterThan(scrollArea.clientHeight);
-    expect(scrollArea.scrollTop).toBeGreaterThan(0);
     await userEvent.keyboard("{Escape}");
+    sidebarStorageMode = "agent";
     sidebarSync = enabled;
+    await screen.rerender(<YotileBotsSidebarSection />);
     await more.click();
     await direct.click();
+    await more.click();
+    await expect.element(page.getByRole("menuitem", { name: "同步中…" })).toHaveAttribute("aria-disabled", "true");
     expect(quickSync).toHaveBeenCalledTimes(1);
-    await more.click();
-    await expect
-      .element(page.getByRole("menuitem", { name: "同步中…" }))
-      .toHaveAttribute("aria-disabled", "true");
-    await settings.click();
-    await expect.element(dialog.getByRole("button", { name: "同步中…" })).toBeDisabled();
-    const failure = "隔离测试：远端不可达";
-    sidebarSync = { ...enabled, state: "error", lastError: failure };
-    syncInFlight.resolve(sidebarSync);
-    await expect.element(dialog.getByRole("alert")).toHaveTextContent(failure);
-    await close();
-    expect(more.element().querySelector("[title]")?.getAttribute("title")).toBe(failure);
-    expect(quickSync).toHaveBeenCalledTimes(1);
-    expect(configureSync).not.toHaveBeenCalled();
-    // A failed HTTP request must also release the guard and remain diagnosable.
-    quickSync.mockRejectedValueOnce(new Error("隔离测试：本机同步服务未响应"));
-    await more.click();
-    await direct.click();
-    await more.click();
-    await settings.click();
-    await expect
-      .element(dialog.getByRole("alert"))
-      .toHaveTextContent("隔离测试：本机同步服务未响应");
-    await close();
-    expect(configureSync).not.toHaveBeenCalled();
-    sidebarSync = enabled;
-    quickSync.mockResolvedValueOnce(enabled);
-    await more.click();
-    await direct.click();
-    await more.click();
+    pending.resolve(enabled);
     await expect.element(direct).toBeVisible();
-    await settings.click();
-    await expect.element(dialog.getByText(/已启用/)).toBeVisible();
-    await expect.element(dialog.getByRole("alert")).not.toBeInTheDocument();
-    await close();
-    expect(quickSync).toHaveBeenCalledTimes(3);
-    expect(configureSync).not.toHaveBeenCalled();
   } finally {
-    syncInFlight.resolve(enabled);
-    sidebarBots = [bot];
+    pending.resolve(enabled);
+    sidebarStorageMode = undefined;
     sidebarSync = disabledSync;
     quickSync.mockReset();
-    localStorage.removeItem(sidebarPreferenceKey);
   }
 });
 
@@ -2760,10 +2692,7 @@ it("filters a three-column Bot and room grid, preserves preferences, and presele
       await expect.element(shared.getByRole("button", { name: "新建领域" })).toBeVisible();
       const memory = shared.getByRole("textbox", { name: "全局共享记忆内容" });
       await memory.fill("尚未保存的记忆");
-      await shared.getByRole("button", { name: "多机同步设置" }).click();
-      const sync = page.getByRole("dialog", { name: "多机自动同步（Git）" });
-      await expect.element(sync).toBeVisible();
-      await sync.getByRole("button", { name: "关闭", exact: true }).click();
+      await expect.element(shared.getByRole("button", { name: "多机同步设置" })).toBeVisible();
       await expect.element(memory).toHaveValue("尚未保存的记忆");
       await shared.getByRole("button", { name: "关闭", exact: true }).click();
 

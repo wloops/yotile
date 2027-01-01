@@ -568,6 +568,7 @@ it("opens storage by URL and reveals backup and revision controls in English", a
   await using screen = await mount(enginesPath + "?tab=storage").screen;
   await expect.element(screen.getByRole("tab", { name: "Storage & Sync" })).toHaveAttribute("aria-selected", "true");
   await expect.element(screen.getByText("Review laptop")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Legacy Git Sync" })).not.toBeInTheDocument();
   const backup = screen.getByRole("button", { name: "Back Up and Push Read-Only Snapshot" });
   await expect.element(backup).not.toBeInTheDocument();
   await screen.getByText("Hot Backups & Snapshots").click();

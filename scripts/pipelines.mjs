@@ -12,6 +12,9 @@ import { createLocalPipelineHandoff, summarizeRun } from '../daemon/pipelines/se
 import { createWorkspaceReader } from '../daemon/pipelines/workspace.mjs';
 import { createProjectsStore } from '../daemon/projects-store.mjs';
 import { createSpacesStore } from '../daemon/spaces-store.mjs';
+import { sqlitePath, sqliteMode } from '../daemon/storage/runtime.mjs';
+import { Repository } from '../daemon/storage/repository.mjs';
+import { SQLiteAdapter } from '../daemon/storage/sqlite-adapter.mjs';
 
 const help = 'node scripts/pipelines.mjs [--once] [--dry-run] [--lookback-hours N] [--config PATH] [--pipeline ID]';
 
@@ -34,28 +37,24 @@ export async function main(args, dependencies = {}) {
   const hostId = 'host:' + fingerprint(localFile);
   const getLocal = () => {
     const local = existsSync(localFile) ? JSON.parse(readFileSync(localFile, 'utf8')) : {};
-    return { ...local, ...repo?.readRuntime('host_bindings', hostId) };
+    return { ...local, ...repo.readRuntime('host_bindings', hostId) };
   };
   const projectStore = createProjectsStore({ root, spaceStore: createSpacesStore(root), getLocal, getSyncStatus: () => ({}) });
   const workspace = createWorkspaceReader({ root, home, getLocal, projectStore, checkAccess() {
     if (getLocal().memoryV1?.paused) throw new PipelineError('迁移期间已暂停流水线');
   } });
-  const filename = env.YOTILE_BOTS_STORAGE === 'sqlite' ? t3DatabasePath(home, env) : join(home, '.t3/userdata/statev2.sqlite');
+  const filename = t3DatabasePath(home, env);
   const notify = createLocalPipelineHandoff({ publicRoot: root, projectStore, observer: new T3ReceiptObserver(filename),
     rpc: handoffRpc ?? createLocalT3Rpc({ home, filename, env }), botBinding: (id) => getLocal().bots?.[id],
-    projectSessions: (id) => repo?.projectSessions(id, hostId) });
-  let repo;
-  if (env.YOTILE_BOTS_STORAGE === 'sqlite') {
-    const { sqlitePath, sqliteMode } = await import('../daemon/storage/runtime.mjs');
-    const { Repository } = await import('../daemon/storage/repository.mjs');
-    const { SQLiteAdapter } = await import('../daemon/storage/sqlite-adapter.mjs');
-    repo = new Repository(new SQLiteAdapter(sqlitePath(sqliteMode(env), env), { readOnly: true }));
-  }
+    projectSessions: (id) => repo.projectSessions(id, hostId) });
+  const database = sqlitePath(sqliteMode(env), env, root);
+  if (!existsSync(database)) throw new PipelineError("SQLite 数据库尚未初始化，请先启动 daemon 或完成迁移");
+  const repo = new Repository(new SQLiteAdapter(database, { readOnly: true }));
   let report;
   try {
     report = await runPipelines(config, { ...options, pipelineId: values.pipeline }, { home, env, root, workspace, notify, ...runDependencies });
   } finally {
-    repo?.close();
+    repo.close();
   }
   const summary = summarizeRun(report);
   output(JSON.stringify(summary, null, 2));

@@ -103,11 +103,11 @@ export function ProjectsPanel({ botId, botName }: { botId: string; botName?: str
   const { projects, writesEnabled, sync } = listing.result;
   const canWrite = writesEnabled && !sync.paused && !sync.conflict;
   const syncNeedsAttention =
-    !storageMode &&
+    storageMode === "agent" &&
     sync.enabled &&
     !sync.paused &&
     !sync.conflict &&
-    (sync.state === "error" || sync.lastSyncAt === null);
+    sync.degraded === true;
 
   const archivedCount = projects.filter((p) => p.status === "archived").length;
   const needle = search.trim().toLocaleLowerCase();

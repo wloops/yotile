@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { fail } from "../memory-store.mjs";
 import { isInside } from "./disk-check.mjs";
 import { canonical, entry, operateOnAsset, privateDirectory } from "./cleanup-files.mjs";
+import { artifactNames } from "./cleanup-git.mjs";
 import { sqliteEvidence } from "./cleanup-sqlite.mjs";
 
 const HOUR = 3_600_000;
@@ -27,12 +28,12 @@ function liveProcess(pid) {
 }
 
 export function createAssetLifecycle({ home, host, inspect, authorizeOwner, authorizeAutomation = () => true,
-  eligibleProject, protectedRoots = [], now = Date.now }) {
+  eligibleProject, worktreesRoot = path.join(home, ".t3/worktrees"), protectedRoots = [], now = Date.now }) {
   if (!canonical(home) || typeof host !== "string" || !host) throw new TypeError("本机清理配置无效");
   const ledgerRoot = path.join(home, ".yotile/cleanup");
   const quarantine = path.join(ledgerRoot, "quarantine");
   const ledgerFile = path.join(ledgerRoot, "lifecycle.sqlite");
-  const trees = path.join(home, ".t3/worktrees");
+  const trees = worktreesRoot;
   const backups = path.join(home, ".yotile-v2-migration-backups");
   const protectedPaths = [...protectedRoots, ledgerRoot, path.join(home, ".yotile/bots"), path.join(home, ".t3/userdata")];
   let db;
@@ -142,7 +143,8 @@ export function createAssetLifecycle({ home, host, inspect, authorizeOwner, auth
   function assetFrom(input) {
     const { identity, kind, projectId } = input ?? {};
     const file = identity?.path;
-    if (!kinds.has(kind) || typeof projectId !== "string" || !projectId || identity?.host !== host || !canonical(file) ||
+    const projectScoped = typeof projectId === "string" && projectId.length > 0;
+    if (!kinds.has(kind) || (!projectScoped && !(kind === "backup" && projectId === null)) || identity?.host !== host || !canonical(file) ||
         typeof identity.dev !== "string" || !integerString.test(identity.dev) ||
         typeof identity.ino !== "string" || !integerString.test(identity.ino) ||
         typeof identity.digest !== "string" || !digestPattern.test(identity.digest) ||
@@ -152,13 +154,17 @@ export function createAssetLifecycle({ home, host, inspect, authorizeOwner, auth
     const relativeTree = path.relative(trees, file).split(path.sep);
     const relativeBackup = path.relative(backups, file).split(path.sep);
     const inWorktrees = file !== trees && isInside(file, trees);
-    const artifact = inWorktrees && relativeTree.length >= 2 && ["node_modules", "dist"].includes(path.basename(file));
+    const artifact = inWorktrees && relativeTree.length >= 2 && artifactNames.has(path.basename(file));
     const backup = (file !== backups && isInside(file, backups) && relativeBackup.length === 1) ||
-      (isInside(file, home) && /^t3code\.backup-\d+$/.test(path.basename(file)));
+      (file !== home && isInside(file, home) && /^t3code\.backup-\d{10,13}$/.test(path.basename(file)));
     if (!(kind === "worktree" ? inWorktrees && [1, 2].includes(relativeTree.length) : kind === "artifact" ? artifact : backup))
       fail(409, "资产路径不在清理白名单");
     const { dev, ino, head, digest } = identity;
     return { kind, projectId, path: file, identity: { host, path: file, dev, ino, head, digest } };
+  }
+
+  function assertProject(asset) {
+    if (asset.kind !== "backup" && eligibleProject?.(asset.projectId) !== true) fail(409, "资产不属于可清理的本机项目");
   }
 
   function automatic(projectId) {
@@ -200,7 +206,7 @@ export function createAssetLifecycle({ home, host, inspect, authorizeOwner, auth
   async function execute(item, operation, guard, actor) {
     assertAvailable();
     const asset = assetFrom(item.asset);
-    if (eligibleProject?.(asset.projectId) !== true) fail(409, "资产项目已超出首发范围");
+    assertProject(asset);
     const moving = operation === "quarantine";
     const restoring = operation === "restore";
     const location = moving ? asset.path : quarantinePath(item);
@@ -208,7 +214,7 @@ export function createAssetLifecycle({ home, host, inspect, authorizeOwner, auth
     let started = false;
     try {
       if (restoring && entry(destination)) fail(409, "原路径已占用，恢复已中止");
-      const levels = moving && actor ? ["yellow"] : restoring ? ["green", "yellow"] : ["green"];
+      const levels = actor ? ["green", "yellow"] : ["green"];
       const evidence = await verify(item, location, moving ? "source" : "quarantined", levels, restoring);
       const repository = evidence.repository ?? null;
       const checkPermission = () => {
@@ -216,7 +222,7 @@ export function createAssetLifecycle({ home, host, inspect, authorizeOwner, auth
         if (evidence.isCurrent && !evidence.isCurrent()) fail(409, "本机投影或工作区授权已变化");
         if (actor) owner(actor);
         else if (!automatic(asset.projectId)) fail(409, "自动回收开关或项目授权已关闭");
-        if (eligibleProject?.(asset.projectId) !== true) fail(409, "资产项目已超出首发范围");
+        assertProject(asset);
         if (moving && actor && (item.approval?.actor !== actor || item.approval.expires <= now() ||
             !isDeepStrictEqual(item.approval.identity, asset.identity))) fail(409, "Owner 批复已过期或证据不匹配");
       };
@@ -274,10 +280,10 @@ export function createAssetLifecycle({ home, host, inspect, authorizeOwner, auth
       owner(actor);
       database(false);
       const { enabled, projects, batchLimit } = patch ?? {};
-      if (typeof enabled !== "boolean" || !Array.isArray(projects) || projects.length > 1 ||
+      if (typeof enabled !== "boolean" || !Array.isArray(projects) || new Set(projects).size !== projects.length ||
           projects.some((id) => eligibleProject?.(id) !== true && (enabled || !settings().projects.includes(id))) ||
           !Number.isInteger(batchLimit) || batchLimit < 1 || batchLimit > 50)
-        fail(400, "清理开关、首发项目或批次上限无效");
+        fail(400, "清理开关、项目或批次上限无效");
       if (enabled) assertAvailable();
       database(true);
       transaction(() => {
@@ -290,7 +296,7 @@ export function createAssetLifecycle({ home, host, inspect, authorizeOwner, auth
       owner(actor);
       assertAvailable();
       const asset = assetFrom(input);
-      if (eligibleProject?.(asset.projectId) !== true) fail(409, "资产项目已超出首发范围");
+      assertProject(asset);
       await leased((guard) => execute(queue(asset, actor), "quarantine", guard, actor));
     },
     async restore(id, actor) {

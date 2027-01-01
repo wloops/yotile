@@ -42,9 +42,8 @@ type SpaceFields = Pick<SpaceSummary, "name" | "color" | "order"> & { content: s
 
 export interface SyncStatus {
   enabled: boolean;
-  remote: string;
-  autoSync: boolean;
-  state: "idle" | "syncing" | "error";
+  degraded?: boolean;
+  state: "idle" | "syncing";
   lastSyncAt: string | null;
   lastError: string | null;
 }
@@ -951,9 +950,10 @@ export const saveSpace = (id: string, body: SpaceFields & { revision: string }) 
 export const deleteSpace = (id: string, revision: string) =>
   request<void>(spaceEndpoint(id), "DELETE", { revision });
 export const getSyncStatus = () => request<SyncStatus>("/sync");
-export const configureSync = (body: Partial<Pick<SyncStatus, "remote" | "autoSync">>) =>
-  request<SyncStatus>("/sync", "PUT", body);
-export const triggerSync = () => request<SyncStatus>("/sync", "POST");
+export async function triggerSync() {
+  await request("/sync", "POST", { confirmed: true });
+  return getSyncStatus();
+}
 export const matchLocalProjects = (projects: ReadonlyArray<LinkedProject>) =>
   request<{ matched: number; updated: number }>("/match-projects", "POST", { projects });
 

@@ -6,15 +6,18 @@ import { isDeepStrictEqual } from "node:util";
 import { t3DatabasePath } from "../kernel/t3-receipt-observer.mjs";
 import { isInside } from "./disk-check.mjs";
 import { canonical, entry, sqliteEvidence, sqliteRevision } from "./cleanup-sqlite.mjs";
-import { directories, gitMetadata, gitState, inventory, projectMain, repositoryMarker, reverseDependencies } from "./cleanup-git.mjs";
+import { artifactNames, directories, gitIgnoresDirectory, gitMetadata, gitState, inventory, projectMain, repositoryMarker, reverseDependencies } from "./cleanup-git.mjs";
 import { hotBackups, inspectDatabase, processReferences, processUses, recoveryPoint } from "./cleanup-recovery.mjs";
-import { summarizeCleanupAsset } from "./cleanup-report.mjs";
+import { canApproveCleanup, cleanupBytes, compareCleanupSize, summarizeCleanupAsset } from "./cleanup-report.mjs";
 
 const DAY = 86_400_000;
 const terminal = new Set(["completed", "failed", "interrupted", "cancelled", "rolled_back"]);
-const waits = new Set(["settlement_window", "upgrade_window"]);
-const ephemeral = new Set([".git", "node_modules", "dist"]);
-const ownOrigin = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)wloops\/yotile(?:\.git)?\/?$/i;
+const manualReasons = new Set([
+  "settlement_window", "settlement_unverified", "unmerged_head", "merge_unverified", "rebuildable_artifact",
+  "backup_review", "backup_timestamp_unverified", "upgrade_window", "newer_equivalent_recovery_unverified",
+  "process_visibility_unverified",
+]);
+const ephemeral = new Set([".git", ...artifactNames]);
 const backupName = /^t3code\.backup-\d{10,13}$/;
 const phaseBackupName = /^phase[23]-(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/;
 const migrationName = /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d(?:\.\d{3})?Z(?:[-.][\w.-]+)?$/;
@@ -24,7 +27,6 @@ const present = (file) => Boolean(entry(file));
 const refs = (files, root) => files.some((file) => isInside(file, root) || isInside(root, file));
 const time = (value) => typeof value === "string" && /T.*(?:Z|[+-]\d\d:\d\d)$/.test(value) ? Date.parse(value) : NaN;
 const components = (file, root) => path.relative(root, file).split(path.sep);
-const sorted = (items) => items.sort((a, b) => a.path.localeCompare(b.path));
 
 function localProjection(file) {
   return sqliteEvidence(file, (db, _wal, revision) => {
@@ -97,18 +99,20 @@ async function scanContext(options, request, readProcesses) {
   } catch (error) { issues.push("local T3 projection: " + error.message); }
 
   const trees = new Set(), bases = new Set(), repositories = new Map(), contents = new Map(), backupPaths = new Map();
+  const projectRoots = new Map();
   let graphComplete = validProjection;
-  function readDirs(folder) {
+  function readDirs(folder, required = true) {
     try { return directories(folder); }
-    catch { graphComplete = false; issues.push("directory inventory unavailable: " + folder); return []; }
+    catch { if (required) graphComplete = false; issues.push("directory inventory unavailable: " + folder); return []; }
   }
-  function addInventory(file, stopAt) {
+  function addInventory(file, stopAt, required = true) {
     if (contents.has(file)) return;
     try {
-      const data = inventory(file, { stopAt });
+      const data = inventory(file, { stopAt, onRepository: (repo) => {
+        if (!repositories.has(repo)) repositories.set(repo, null);
+      } });
       contents.set(file, data);
-      for (const repo of data.repositories) if (!repositories.has(repo)) repositories.set(repo, null);
-    } catch { graphComplete = false; issues.push("asset inventory unavailable: " + file); }
+    } catch { if (required) graphComplete = false; issues.push("asset inventory unavailable: " + file); }
   }
   for (const bucket of readDirs(root)) {
     if (entry(bucket)?.isSymbolicLink() || repositoryMarker(bucket)) trees.add(bucket);
@@ -116,45 +120,55 @@ async function scanContext(options, request, readProcesses) {
   }
   for (const workspace of projection.projects) {
     try {
+      if (typeof workspace.path !== "string" || !path.isAbsolute(workspace.path)) throw new Error("invalid project path");
       if (workspace.deletedAt != null && !entry(workspace.path)) continue;
-      canonical(workspace.path);
-      bases.add(workspace.path);
-    } catch { graphComplete = false; issues.push("project path unavailable: " + workspace.projectId); }
+      const real = fs.realpathSync.native(workspace.path);
+      if (!entry(real)?.isDirectory()) throw new Error("expected project directory");
+      if (workspace.deletedAt == null) projectRoots.set(workspace.projectId, real);
+      bases.add(real);
+    } catch { issues.push("project path unavailable: " + workspace.path); }
   }
   for (const { worktreePath } of projection.threads) {
-    if (worktreePath && entry(worktreePath)?.isDirectory() && !isInside(worktreePath, root) && !isInside(worktreePath, quarantine))
-      bases.add(fs.realpathSync.native(worktreePath));
+    try {
+      if (!isInside(worktreePath, root) && !isInside(worktreePath, quarantine) && fs.statSync(worktreePath, { throwIfNoEntry: false })?.isDirectory())
+        bases.add(fs.realpathSync.native(worktreePath));
+    } catch { issues.push("thread worktree path unavailable: " + worktreePath); }
   }
   for (const file of readDirs(backupRoot)) backupPaths.set(file, "migration");
   // An upgrade can leave its backup inside the checkout or directly beside it.
   // Sibling discovery does not confer project ownership on the backup.
   const backupParents = new Set([...bases, ...trees, ...[...bases].map((base) => path.dirname(base))]);
   for (const folder of backupParents) {
-    for (const file of readDirs(folder)) if (backupName.test(path.basename(file))) backupPaths.set(file, "upgrade");
+    for (const file of readDirs(folder, false)) if (backupName.test(path.basename(file))) backupPaths.set(file, "upgrade");
   }
   for (const bucket of readDirs(quarantine)) for (const child of readDirs(bucket)) addInventory(child);
   if (request?.phase === "quarantined" && request.kind !== "artifact") addInventory(request.path);
   const separate = new Set([...trees, ...backupPaths.keys(), root, quarantine]);
-  for (const base of bases) addInventory(base, separate);
-  for (const file of [...trees, ...backupPaths.keys()]) addInventory(file, new Set([...backupPaths.keys()].filter((other) => other !== file)));
+  for (const base of bases) addInventory(base, separate, false);
+  for (const file of [...trees, ...backupPaths.keys()]) addInventory(file, undefined, false);
   // Registered worktrees may live outside the T3 managed root. They still contribute reverse references.
   for (const [repo] of repositories) {
     try {
       const info = await gitMetadata(repo);
       repositories.set(repo, info);
+      if (!info.alternatesComplete) issues.push("Git alternates unavailable: " + repo);
+      else if (info.metadataWarnings) issues.push("Git metadata needs review: " + repo);
       for (const tree of info.worktrees) {
-        if (!repositories.has(tree.path) && !tree.prunable && entry(tree.path)?.isDirectory()) addInventory(tree.path);
+        try {
+          if (!tree.prunable && fs.statSync(tree.path, { throwIfNoEntry: false })?.isDirectory()) {
+            const real = fs.realpathSync.native(tree.path);
+            if (!repositories.has(real)) addInventory(real, undefined, false);
+          }
+        } catch { issues.push("Git worktree path unavailable: " + tree.path); }
       }
-    } catch { graphComplete = false; issues.push("Git metadata unavailable: " + repo); }
+    } catch { issues.push("Git metadata unavailable: " + repo); }
   }
   const projects = await Promise.all(projection.projects.filter(({ deletedAt }) => deletedAt == null).map(async (project) => {
-    let main = null;
-    try { if (repositories.get(project.path)) main = await projectMain(project.path); } catch { /* no verified origin */ }
-    return { ...project, main, eligible: false };
+    const root = projectRoots.get(project.projectId);
+    const meta = repositories.get(root);
+    const main = meta ? await projectMain(root).catch(() => null) : null;
+    return { ...project, root, main, eligible: Boolean(meta && !project.archivedAt) };
   }));
-  const eligible = projects.filter((project) => !project.archivedAt && ownOrigin.test(project.main?.origin ?? ""));
-  if (eligible.length === 1) eligible[0].eligible = true;
-  else if (validProjection) issues.push("expected exactly one registered yotile-bots project");
   let recovery = { keep: 14, count: 0, usableCount: 0, latest: null, hotBackups: [], points: [] };
   try { recovery = hotBackups(settings.hotDir); }
   catch { issues.push("rolling backup inventory unavailable"); }
@@ -164,15 +178,14 @@ async function scanContext(options, request, readProcesses) {
     try { recovery.points.push(recoveryPoint(file)); }
     catch { issues.push("migration recovery point unavailable: " + file); }
   }
-  return { ...settings, trees, repositories, projects, threads: projection.threads, contents, backupPaths, issues, recovery, projection,
+  return { ...settings, trees, repositories, projects, backupParents, threads: projection.threads, contents, backupPaths, issues, recovery, projection,
     gitStates: new Map(),
     graphComplete, validProjection, processes: await readProcesses() };
 }
 
-function projectionStillValid({ t3File, projection }, verified) {
+function projectionStillValid({ t3File, projection }) {
   try {
     if (sqliteRevision(t3File) === projection.revision) return true;
-    if (verified) return false;
     const current = localProjection(t3File);
     return isDeepStrictEqual(current.projects, projection.projects) && isDeepStrictEqual(current.threads, projection.threads);
   } catch { return false; }
@@ -197,7 +210,7 @@ function finish(context, asset, original, proof, head = null) {
     asset.identity = { host: context.host, path: asset.path, dev, ino, head,
       digest: digest([context.host, asset.projectId, asset.kind, original, dev, ino, head, proof]) };
   } catch { reason(asset, "unsafe_path"); }
-  asset.approvable = asset.grade === "yellow" && asset.reasons.every(({ code }) => waits.has(code));
+  asset.approvable = asset.grade === "yellow" && asset.reasons.every(({ code }) => manualReasons.has(code));
   return asset;
 }
 
@@ -208,26 +221,34 @@ function checkScope(context, asset, original) {
   for (const [target, protection] of context.protectedPaths) {
     if (refs([target], file) || refs([target], original)) reason(asset, protection);
   }
-  const reverse = reverseDependencies(file, [...context.repositories.values()].filter(Boolean));
+  for (const { path: registered, root } of context.projects) {
+    if ([registered, root].some((target) => typeof target === "string" && path.isAbsolute(target) &&
+        (refs([target], original) || refs([target], file)))) reason(asset, "registered_project_root");
+  }
+  const repositories = [...context.repositories.values()].filter(Boolean);
+  const reverse = reverseDependencies(file, repositories);
+  if (file !== original) reverse.push(...reverseDependencies(original, repositories));
   asset.evidence.reverseDependencies = reverse;
   if (reverse.length) reason(asset, "git_reverse_dependency");
-  if (processUses(file, context.processes)) reason(asset, "asset_busy");
+  if (processUses(file, context.processes) || processUses(original, context.processes)) reason(asset, "asset_busy");
   if (!context.processes.verified) reason(asset, "process_visibility_unverified", "yellow");
 }
 
-function checkThreads(context, asset, original, actual) {
-  const threads = matchingThreads(context.threads, original, actual);
+function checkThreads(context, asset, threads) {
   asset.evidence.threads = threads;
-  if (!threads.length || threads.some((thread) => thread.projectId !== asset.projectId)) reason(asset, "thread_ownership_unknown");
-  if (threads.some(({ settled, settledAt }) => !settled || time(settledAt) > context.now)) reason(asset, "thread_unsettled");
   if (threads.some(({ activeRun }) => activeRun)) reason(asset, "thread_has_active_run");
+  if (threads.some((thread) => thread.deletedAt == null && thread.archivedAt == null &&
+      (thread.settledOverride === "active" || (!thread.settled && thread.unsettledAt != null))))
+    reason(asset, "thread_unsettled");
+  if (!threads.length || threads.some((thread) => !thread.settled || time(thread.settledAt) > context.now))
+    reason(asset, "settlement_unverified", "yellow");
   if (threads.some(({ settled, settledAt }) => settled && context.now - time(settledAt) <= 7 * DAY))
     reason(asset, "settlement_window", "yellow");
 }
 
 function gradeGit(asset, state) {
   if (state.tracked.length || state.untracked.length || state.hiddenChanges) reason(asset, "uncommitted_changes");
-  if (state.merge === "unmerged") reason(asset, "unmerged_head");
+  if (state.merge === "unmerged") reason(asset, "unmerged_head", "yellow");
   if (state.merge === "possible_squash" || state.merge === "unverified") reason(asset, "merge_unverified", "yellow");
   if (state.locked || state.operation) reason(asset, "git_locked_or_busy");
   if (state.submodules.length) reason(asset, "contains_submodules", "yellow");
@@ -241,19 +262,21 @@ function readGitState(context, meta, target) {
 
 async function worktreeEvidence(context, file, original, artifact = null) {
   const meta = context.repositories.get(file);
-  const owners = context.projects.filter((project) => context.repositories.get(project.path)?.commonDir === meta?.commonDir && meta);
-  const project = owners.length === 1 ? owners[0] : null;
+  const owners = context.projects.filter((project) => meta && context.repositories.get(project.root)?.commonDir === meta.commonDir);
+  const source = artifact ? file : original;
+  const threads = matchingThreads(context.threads, source, file);
+  const threadOwners = new Set(threads.map(({ projectId }) => projectId));
+  const project = owners.find(({ projectId, eligible }) => eligible && threadOwners.has(projectId)) ??
+    owners.find(({ eligible }) => eligible) ?? owners[0];
   const asset = makeAsset(artifact ? "artifact" : "worktree", artifact?.actual ?? file, project);
   const sourceTree = artifact ? file : original;
-  if (artifact && reverseDependencies(original, [...context.repositories.values()].filter(Boolean)).length)
-    reason(asset, "git_reverse_dependency");
   checkScope(context, asset, original);
   if (!project || !isInside(sourceTree, context.root) || ![1, 2].includes(components(sourceTree, context.root).length))
     reason(asset, "worktree_ownership_unknown");
   if (project && !project.eligible) reason(asset, "project_outside_cleanup_scope");
-  checkThreads(context, asset, sourceTree, file);
+  checkThreads(context, asset, threads);
   const data = context.contents.get(file);
-  if (!meta || !data) {
+  if (!meta?.alternatesComplete || meta.metadataWarnings || !data) {
     reason(asset, "git_evidence_unavailable");
     return finish(context, asset, original, null);
   }
@@ -269,7 +292,7 @@ async function worktreeEvidence(context, file, original, artifact = null) {
     ignored: state.ignored, untracked: state.untracked, tracked: state.tracked, busy: state.operation || processUses(asset.path, context.processes),
     alternates: meta.alternates, worktrees: meta.worktrees };
   asset.evidence.git = git;
-  const projectPath = project?.path ?? null;
+  const projectPath = project?.root ?? null;
   asset.evidence.repository = projectPath;
   const nested = [];
   for (const repo of data.repositories.filter((repo) => repo !== file)) {
@@ -290,12 +313,9 @@ async function worktreeEvidence(context, file, original, artifact = null) {
       if (!artifact) {
         if (child.locked || child.operation) reason(asset, "git_locked_or_busy");
         if (child.hiddenChanges) reason(asset, "uncommitted_changes");
-        if (child.merge === "unmerged" || child.untracked.length) reason(asset, "nested_uncommitted_or_unmerged");
-        else if (child.tracked.length) {
-          if (generatedSetup && child.tracked.every(({ code }) => code === " M")) reason(asset, "nested_setup_changes_unverified", "yellow");
-          else reason(asset, "nested_uncommitted_or_unmerged");
-        }
-        if (child.merge !== "merged" || child.ignored.length || child.submodules.length || child.skipWorktree.length)
+        if (child.merge === "unmerged" || child.untracked.length || child.tracked.length)
+          reason(asset, "nested_uncommitted_or_unmerged");
+        if (child.merge !== "merged" || child.submodules.length || child.skipWorktree.length)
           reason(asset, "nested_worktree_unverified", "yellow");
       }
     } catch {
@@ -308,7 +328,6 @@ async function worktreeEvidence(context, file, original, artifact = null) {
     asset.bytes = data.bytes;
     if (!state.linked || state.sparseCheckout || state.skipWorktree.length || meta.alternates.length || data.repositories.length > 1 || data.unsafe)
       reason(asset, "git_move_unverified", "yellow");
-    if (state.ignored.length) reason(asset, "ignored_files_present", "yellow");
   }
   return { asset, state, data, nested, proof: { threads: asset.evidence.threads,
     head: state.head, target: project?.main?.target ?? null, repository: projectPath, gitDir: meta.gitDir,
@@ -324,8 +343,8 @@ function artifactFingerprint(dir) {
     for (const { name } of fs.readdirSync(folder, { withFileTypes: true })) {
       const file = path.join(folder, name), stat = entry(file);
       if (!stat || files.length >= 1_000_000) throw new Error("artifact inventory incomplete");
-      if (stat.dev !== root.dev || stat.uid !== root.uid || (stat.mode & 0o022n) ||
-          (stat.isFile() ? stat.nlink > 1n : !stat.isDirectory())) unsafe = true;
+      if (stat.dev !== root.dev || stat.uid !== root.uid || (!stat.isSymbolicLink() && (stat.mode & 0o022n)) ||
+          !(stat.isFile() || stat.isDirectory() || stat.isSymbolicLink())) unsafe = true;
       if (stat.isDirectory()) queue.push(file);
       if (!seen.has(stat.ino)) { seen.add(stat.ino); bytes += Number(stat.blocks) * 512; }
       files.push([path.relative(dir, file), String(stat.ino), String(stat.mode), String(stat.size), String(stat.mtimeNs)]);
@@ -334,7 +353,7 @@ function artifactFingerprint(dir) {
   return { bytes, unsafe, fingerprint: digest(files.sort((a, b) => a[0].localeCompare(b[0]))) };
 }
 
-function rebuildEvidence(file, original, repo, state) {
+function rebuildEvidence(file, original, repo, state, ignored) {
   const parent = path.dirname(original), manifest = path.join(parent, "package.json");
   const tracked = (target) => state.index.some(({ file: name, mode }) => name === path.relative(repo, target) && mode.startsWith("100"));
   const status = state.tracked.concat(state.untracked.map((name) => ({ file: name })));
@@ -346,8 +365,7 @@ function rebuildEvidence(file, original, repo, state) {
     .map((lock) => path.join(repo, lock)).find((lock) => entry(lock)?.isFile() && unchanged(lock));
   const covered = (item) => isInside(path.join(repo, item), original);
   const referenced = state.index.some(({ file: name }) => covered(name));
-  const ignored = state.ignored.some((item) => isInside(original, path.join(repo, item)));
-  const build = name === "dist" && typeof manifestFile?.scripts?.build === "string" && manifestFile.scripts.build.trim();
+  const build = ["dist", ".next", ".vite", ".turbo"].includes(name) && typeof manifestFile?.scripts?.build === "string" && manifestFile.scripts.build.trim();
   const lockedInstall = name === "node_modules" && Boolean(lock) && (parent === repo ||
     (path.basename(lock) === "pnpm-lock.yaml" && unchanged(path.join(repo, "pnpm-workspace.yaml"))));
   return { manifest: manifestOk ? path.relative(file, manifest) : null, lock: lock ? path.relative(file, lock) : null,
@@ -369,16 +387,13 @@ async function inspectWorktree(context, file, original, artifactActual = null) {
     const info = context.repositories.get(repo);
     const child = repo === file ? state : await readGitState(context, info, null);
     const expected = nested.find(({ path: dir }) => path.join(file, dir) === repo);
-    if (repo !== file && (child.untracked.length || expected?.merge === "unmerged" ||
-        (child.tracked.length && !expected?.generatedSetup)))
+    if (repo !== file && (child.untracked.length || expected?.merge === "unmerged" || child.tracked.length))
       reason(asset, "nested_uncommitted_or_unmerged");
     if (child.locked || child.operation || child.hiddenChanges) reason(asset, "git_locked_or_busy");
     if (child.submodules.some((name) => refs([path.join(repo, name)], original))) reason(asset, "contains_submodules", "yellow");
-    if (context.processes.paths.some((target) => isInside(target, file))) reason(asset, "asset_busy");
-    const rebuild = rebuildEvidence(file, original, repo, child);
+    if (processUses(file, context.processes)) reason(asset, "asset_busy");
+    const rebuild = rebuildEvidence(file, original, repo, child, await gitIgnoresDirectory(repo, original));
     const moved = artifactActual !== original;
-    // After renaming the generated root Git has nothing left to report as ignored.
-    if (moved) rebuild.ignored = true;
     const content = artifactFingerprint(artifactActual);
     const inventoryResult = moved ? inventory(artifactActual) : data;
     const insideAsset = (item) => isInside(item, artifactActual);
@@ -386,7 +401,7 @@ async function inspectWorktree(context, file, original, artifactActual = null) {
     if (content.unsafe) reason(asset, "artifact_unsafe_content", "yellow");
     if (rebuild.trackedContent) reason(asset, "artifact_contains_tracked_content");
     if (!rebuild.rebuildable || !rebuild.ignored) reason(asset, "artifact_rebuild_unverified", "yellow");
-    reason(asset, "artifact_provenance_unverified", "yellow");
+    reason(asset, "rebuildable_artifact", "yellow");
     asset.bytes = content.bytes;
     asset.evidence.artifact = { ...rebuild, repository: path.relative(file, repo) || ".", head: child.head };
     return finish(context, asset, original, { ...proof, artifact: asset.evidence.artifact, fingerprint: content.fingerprint }, state.head);
@@ -406,20 +421,31 @@ function migrationTime(name) {
   return Date.parse(name.replace(/T(\d\d)-(\d\d)-(\d\d)/, "T$1:$2:$3").split("Z")[0] + "Z");
 }
 
-function inspectBackup(context, file, original, type) {
-  const project = context.projects.find((item) => item.eligible);
-  const name = path.basename(original);
-  const inferred = project && (type === "migration" ? path.dirname(original) === context.backupRoot && Number.isFinite(migrationTime(name)) :
-    backupName.test(name) && (path.dirname(original) === project.path || [...context.trees].some((tree) =>
-      tree === path.dirname(original) && context.repositories.get(tree)?.commonDir === context.repositories.get(project.path)?.commonDir)));
-  const asset = makeAsset("backup", file, inferred ? project : null);
+async function inspectBackup(context, file, original, type) {
+  const name = path.basename(original), parent = path.dirname(original);
+  const recognized = type === "migration" ? parent === context.backupRoot && Number.isFinite(migrationTime(name)) :
+    backupName.test(name) && context.backupParents.has(parent);
+  const asset = makeAsset("backup", file, null);
   checkScope(context, asset, original);
-  if (!inferred) reason(asset, "backup_ownership_unknown");
-  asset.evidence.threads = matchingThreads(context.threads, original, file);
-  if (asset.evidence.threads.some((thread) => !thread.settled || thread.activeRun)) reason(asset, "thread_unsettled");
+  if (!recognized) reason(asset, "backup_ownership_unknown");
+  checkThreads(context, asset, matchingThreads(context.threads, original, file));
   const data = context.contents.get(file);
   if (!data) reason(asset, "backup_inventory_unavailable");
   if (data?.unsafe) reason(asset, "backup_unsafe_content", "yellow");
+  for (const repo of data?.repositories ?? []) {
+    const meta = context.repositories.get(repo);
+    if (!meta?.alternatesComplete || meta.metadataWarnings) { reason(asset, "git_evidence_unavailable"); continue; }
+    try {
+      if (meta.bare) {
+        if (entry(path.join(meta.gitDir, "index.lock"))) reason(asset, "git_locked_or_busy");
+        continue;
+      }
+      const state = await readGitState(context, meta);
+      gradeGit(asset, state);
+      if (state.linked || !isInside(meta.gitDir, file) || !isInside(meta.commonDir, file) || meta.alternates.length)
+        reason(asset, "git_move_unverified", "yellow");
+    } catch { reason(asset, "git_evidence_unavailable"); }
+  }
   if (data && data.protectedPaths.some((target) => path.basename(target) === "hub-cache.db" ||
       (entry(target)?.isDirectory() && entry(path.join(target, ".yotile-snapshot.json"))))) reason(asset, "readonly_snapshot");
   asset.bytes = data?.bytes ?? null;
@@ -436,10 +462,10 @@ function inspectBackup(context, file, original, type) {
   // Hot backups demonstrate continuity of current SQLite only. They cannot replace a legacy
   // tree or a T3 checkout, and the old formats do not record a verified upgrade cutover.
   if (!point?.usable || !newer) reason(asset, "newer_equivalent_recovery_unverified", "yellow");
-  reason(asset, "upgrade_continuity_unverified", "yellow");
+  reason(asset, "backup_review", "yellow");
   asset.evidence.recovery = { type, backupAt: Number.isFinite(backupAt) ? backupAt : null, point, newer: newer ?? null,
     latestHotBackup: context.recovery.latest };
-  return finish(context, asset, original, { type, backupAt, schema: point?.schema, newer: newer?.path }, null);
+  return finish(context, asset, original, { type, backupAt, schema: point?.schema }, null);
 }
 
 function protectedAssets(context) {
@@ -450,7 +476,7 @@ function protectedAssets(context) {
   });
 }
 
-export async function collectCleanupEvidence(options = {}, { readProcesses = processReferences, verifyScope = () => false } = {}) {
+export async function collectCleanupEvidence(options = {}, { readProcesses = processReferences } = {}) {
   const context = await scanContext(options, null, readProcesses);
   const assets = protectedAssets(context);
   for (const tree of [...context.trees].sort()) {
@@ -461,29 +487,20 @@ export async function collectCleanupEvidence(options = {}, { readProcesses = pro
       assets.push(summarizeCleanupAsset(await inspectWorktree(context, tree, file, file)));
     }
   }
-  for (const [file, type] of context.backupPaths) assets.push(summarizeCleanupAsset(inspectBackup(context, file, file, type)));
-  const verified = verifyScope();
-  if (!verified) {
-    context.issues.push("cleanup requires verified Git origin and reference inventory and a shared T3 workspace lease");
-    for (const asset of assets) {
-      if (asset.grade !== "red") reason(asset, "cleanup_scope_unverified", "yellow");
-      asset.approvable = false;
-    }
-  }
-  if (context.validProjection && !projectionStillValid(context, verified)) {
+  for (const [file, type] of context.backupPaths) assets.push(summarizeCleanupAsset(await inspectBackup(context, file, file, type)));
+  if (context.validProjection && !projectionStillValid(context)) {
     context.issues.push("local T3 projection changed during cleanup scan");
     for (const asset of assets) { reason(asset, "local_projection_unavailable"); asset.approvable = false; }
   }
-  const candidates = sorted(assets.filter(({ grade }) => grade !== "red"));
-  const green = candidates.filter(({ grade }) => grade === "green");
-  const estimatedBytes = green.filter((asset) => !green.some((parent) => parent !== asset && isInside(asset.path, parent.path)))
-    .reduce((total, asset) => total + (asset.bytes ?? 0), 0);
-  return { host: context.host, scannedAt: new Date(context.now).toISOString(), assets: sorted(assets), candidates,
+  const candidates = assets.filter(({ grade, identity }) => grade !== "red" && identity).sort(compareCleanupSize);
+  const estimatedBytes = cleanupBytes(candidates.filter(canApproveCleanup));
+  return { host: context.host, scannedAt: new Date(context.now).toISOString(),
+    assets: assets.sort((a, b) => a.path.localeCompare(b.path)), candidates,
     projects: context.projects.map(({ projectId, path, eligible }) => ({ projectId, path, eligible })),
     estimatedBytes, recovery: context.recovery, issues: context.issues };
 }
 
-export function createCleanupInspector(options = {}, { readProcesses = processReferences, verifyScope = () => false } = {}) {
+export function createCleanupInspector(options = {}, { readProcesses = processReferences } = {}) {
   return async function inspect({ path: file, originalPath = file, kind, projectId, host, phase = "source" }) {
     const blocked = { host, projectId, kind, path: file, level: "red", safe: false, repository: null,
       dev: null, ino: null, head: null, summary: null };
@@ -501,19 +518,19 @@ export function createCleanupInspector(options = {}, { readProcesses = processRe
       let asset;
       if (kind === "worktree" && (context.trees.has(originalPath) || phase === "quarantined")) {
         asset = await inspectWorktree(context, file, originalPath);
-      } else if (kind === "artifact" && ["node_modules", "dist"].includes(path.basename(originalPath))) {
+      } else if (kind === "artifact" && artifactNames.has(path.basename(originalPath))) {
         const tree = [...context.trees].find((root) => isInside(originalPath, root) && root !== originalPath);
         if (!tree || components(originalPath, tree).slice(0, -1).some((part) => ephemeral.has(part))) return blocked;
         asset = await inspectWorktree(context, tree, originalPath, file);
       } else if (kind === "backup") {
         const type = context.backupPaths.get(originalPath) ?? (phase === "quarantined" &&
           (path.dirname(originalPath) === context.backupRoot ? "migration" : "upgrade"));
-        if (type) asset = inspectBackup(context, file, originalPath, type);
+        if (type) asset = await inspectBackup(context, file, originalPath, type);
       }
-      const isCurrent = () => verifyScope() && sqliteRevision(context.t3File) === context.projection.revision;
-      if (!asset?.identity || asset.projectId !== projectId || !context.projects.some((project) => project.projectId === projectId && project.eligible) || !isCurrent()) return blocked;
+      const isCurrent = () => sqliteRevision(context.t3File) === context.projection.revision;
+      if (!asset?.identity || asset.projectId !== projectId || (kind !== "backup" && !context.projects.some((project) => project.projectId === projectId && project.eligible)) || !isCurrent()) return blocked;
       const { dev, ino, head, digest: summary } = asset.identity;
-      return { ...blocked, dev, ino, head, summary, level: asset.grade, safe: asset.grade === "green" || asset.approvable,
+      return { ...blocked, dev, ino, head, summary, level: asset.grade, safe: canApproveCleanup(asset),
         repository: kind === "worktree" ? asset.evidence.repository : null, reasons: asset.reasons, isCurrent };
     } catch { return blocked; }
   };

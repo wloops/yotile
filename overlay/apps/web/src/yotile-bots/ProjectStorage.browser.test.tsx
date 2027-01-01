@@ -250,6 +250,7 @@ it("opens the storage tab from the sidebar and confirms snapshot, device revocat
   await btn("更多 Bot 与群聊操作").click();
   await page.getByRole("menuitem", { name: "存储与多设备同步" }).click();
   await expect.element(page.getByRole("tab", { name: "存储与同步" })).toHaveAttribute("aria-selected", "true");
+  await expect.element(page.getByRole("button", { name: "旧版 Git 同步" })).not.toBeInTheDocument();
   expect(app.router.state.location.search).toMatchObject({ tab: "storage" });
   for (const name of ["存储与连接总览", "已接入设备"]) {
     await expect.element(page.getByRole("region", { name })).toBeVisible();

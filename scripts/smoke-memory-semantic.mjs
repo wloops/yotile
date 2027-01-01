@@ -388,12 +388,16 @@ test("daemon awaits semantic preview and run over HTTP", { timeout: 5_000 }, asy
     fs.rmSync(dir, { recursive: true, force: true });
   });
   const mock = await modelServer(t, VALID_PLAN);
+  const config = semanticConfig(mock.baseUrl);
+  config.semantic.apiKey = TEST_API_KEY;
+  fs.writeFileSync(path.join(dir, "local.json"), JSON.stringify({ bots: {}, projectPaths: {}, memorySleep: config }), { mode: 0o600 });
   const child = spawn(
     process.execPath,
     [path.resolve(import.meta.dirname, "../daemon/yotile-bot-daemon.mjs")],
     {
       env: {
-        ...process.env,
+        PATH: process.env.PATH,
+        HOME: dir,
         YOTILE_BOTS_DIR: path.join(dir, "bots"),
         YOTILE_BOTS_LOCAL_STATE: path.join(dir, "local.json"),
         YOTILE_BOTS_MAINTENANCE_CONFIG: path.join(dir, "maintenance.json"),
@@ -402,7 +406,6 @@ test("daemon awaits semantic preview and run over HTTP", { timeout: 5_000 }, asy
         YOTILE_BOTS_PROJECT_WRITES: "1",
         YOTILE_BOTS_PORT: "0",
         YOTILE_BOTS_DISABLE_SLEEP_TIMER: "1",
-        YOTILE_BOTS_DISABLE_SYNC_TIMER: "1",
         YOTILE_BOTS_LEGACY_PRIVATE_API: "1",
         YOTILE_ROUTINES_DISABLE_TIMER: "1",
       },
@@ -453,9 +456,7 @@ test("daemon awaits semantic preview and run over HTTP", { timeout: 5_000 }, asy
     key: keys.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
   }));
   const route = "/" + bot.id;
-  const config = semanticConfig(mock.baseUrl);
-  config.semantic.apiKey = TEST_API_KEY;
-  const status = await request(route + "/memory/sleep/config", "PUT", config);
+  const status = await request(route + "/memory/sleep/status");
   assert.equal(status.config.semantic.hasApiKey, true);
   assert.equal(Object.hasOwn(status.config.semantic, "apiKey"), false);
   const overview = await request(route + "/memory/overview");

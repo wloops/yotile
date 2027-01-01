@@ -1,0 +1,7 @@
+# PM-098 · Actionable disk cleanup
+
+The scanner downgraded every production candidate, and the daemon never passed the inspector to the lifecycle service. An unavailable registered path also blocked unrelated repositories. The daemon now uses live inspection with the local Owner authorization and the 48-hour same-volume quarantine. Repository probe failures generate path-specific warnings. Readable Git references still protect their targets, including when another alternate in the same file is missing.
+
+The worktree scan and Git mutation guard both check staged, tracked, and non-ignored untracked work. Explicitly reactivated threads, running threads, live processes, Git operations, registered project roots, and reverse references block cleanup. Missing settlement and merge evidence can be reviewed manually. Automatic quarantine is opt-in per host and project. Owner-approved yellow items require explicit release confirmation.
+
+On desktop hosts, some same-user processes restrict inspection. Incomplete visibility makes an otherwise safe asset yellow and manually approvable. Detected process references still make the asset red. The signed smoke test uses the host process inventory to quarantine a linked worktree containing ignored outputs, restore it, then quarantine it again and remove it. A separate fixture forces incomplete visibility to check that automation leaves the worktree in place.

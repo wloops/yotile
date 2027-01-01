@@ -16,7 +16,7 @@ const projectId = "fixture-project";
 const host = "fixture-host";
 
 function asset(name: string) {
-  const path = "/fixture/worktrees/yotile-bots/" + name;
+  const path = "/fixture/worktrees/sample/" + name;
   return {
     path,
     projectId,
@@ -66,7 +66,7 @@ function fixture(patch?: Partial<CleanupStatus>): CleanupStatus {
     available: true,
     canManageHost: true,
     settings: { enabled: false, projects: [], batchLimit: 5 },
-    projects: [{ projectId, path: "/fixture/yotile-bots", eligible: true }],
+    projects: [{ projectId, path: "/fixture/sample", eligible: true }],
     candidates: [],
     items: [],
     estimatedBytes: 2 ** 30,
@@ -87,16 +87,27 @@ function transport(status: () => unknown, mutate: (path: string, body: unknown) 
   });
 }
 
-it("reads project and switch state back, reveals evidence, and submits only selected eligible yellow assets", async () => {
-  const green = candidate("green", "green", false);
+it("reads project and switch state back, reveals evidence, and submits only selected eligible assets", async () => {
+  const green = { ...candidate("green", "green", false), bytes: 2 ** 29 };
   const yellow = candidate("yellow", "yellow", true);
-  const other = candidate("other-yellow", "yellow", true);
+  const other = { ...candidate("other-yellow", "yellow", true), bytes: null };
   const red = candidate("red", "red", true);
   const blocked = candidate("blocked", "yellow", false);
-  let status = fixture({ candidates: [green, yellow, other, red, blocked] });
+  let status = fixture({
+    candidates: [other, yellow, red, blocked, green],
+    issues: ["project path unavailable: /fixture/missing"],
+  });
   const writes = vi.fn((path: string, body: unknown) => {
     if (path === "/settings") status = { ...status, settings: body as CleanupStatus["settings"] };
-    if (path === "/approve") return Response.json({ error: "执行时证据已变化" }, { status: 409 });
+    if (path === "/approve") {
+      const { identity } = body as CleanupCandidate;
+      if (identity.path === yellow.path)
+        return Response.json({ error: "执行时证据已变化" }, { status: 409 });
+      status = {
+        ...status,
+        candidates: status.candidates.filter((row) => row.path !== identity.path),
+      };
+    }
     return Response.json({ ok: true });
   });
   using _fetch = stubGlobal(
@@ -110,15 +121,22 @@ it("reads project and switch state back, reveals evidence, and submits only sele
     </>,
   );
 
-  await expect.element(view.getByText(/严格绿灯预计可释放 1.00 GiB/)).toBeVisible();
+  await expect.element(view.getByText(/可选项目预计可释放 1.00 GiB/)).toBeVisible();
   await expect.element(view.getByText(/现有热备 14 份/)).toBeVisible();
+  await expect.element(view.getByText("注册项目路径不可用 · /fixture/missing")).toBeVisible();
   await expect.element(view.getByText(red.path, { exact: true })).not.toBeInTheDocument();
-  await expect.element(view.getByLabelText("批复 " + green.path)).not.toBeInTheDocument();
+  await expect.element(view.getByLabelText("批复 " + green.path)).toBeVisible();
   await expect.element(view.getByLabelText("批复 " + blocked.path)).not.toBeInTheDocument();
+  expect(
+    view
+      .getByRole("checkbox")
+      .elements()
+      .map((element) => element.getAttribute("aria-label")),
+  ).toEqual([green, yellow, other].map(({ path }) => "批复 " + path));
   await view.getByText("展开证据", { exact: true }).first().click();
   await expect.element(view.getByText(/"schema": "v5"/).first()).toBeVisible();
 
-  const project = view.getByRole("switch", { name: "/fixture/yotile-bots" });
+  const project = view.getByRole("switch", { name: "/fixture/sample" });
   await project.click();
   await expect.element(project).toBeChecked();
   const global = view.getByRole("switch", { name: "自动回收总开关" });
@@ -131,11 +149,14 @@ it("reads project and switch state back, reveals evidence, and submits only sele
     confirmed: true,
   });
 
+  await view.getByLabelText("批复 " + green.path).click();
   await view.getByLabelText("批复 " + yellow.path).click();
-  await view.getByRole("button", { name: "批复所选项目（1）" }).click();
+  await expect.element(view.getByText(/所选项目预计可释放 · 512.00 MiB/)).toBeVisible();
+  await view.getByRole("button", { name: "批复所选项目（2）" }).click();
   await expect.element(view.getByText(/执行时证据已变化/)).toBeVisible();
-  await expect.element(view.getByText("守护进程已确认 0 / 1 项批复")).toBeVisible();
+  await expect.element(view.getByText("守护进程已确认 1 / 2 项批复")).toBeVisible();
   expect(writes.mock.calls.filter(([path]) => path === "/approve")).toEqual([
+    ["/approve", { identity: green.identity, kind: green.kind, projectId }],
     ["/approve", { identity: yellow.identity, kind: yellow.kind, projectId }],
   ]);
 });
@@ -183,7 +204,10 @@ it("shows old quarantined assets in diagnosis with guidance and no asset action"
   const item = quarantined("legacy");
   const status = fixture({ available: false, items: [item] });
   const writes = vi.fn(() => Response.json({ ok: true }));
-  using _fetch = stubGlobal("fetch", transport(() => status, writes));
+  using _fetch = stubGlobal(
+    "fetch",
+    transport(() => status, writes),
+  );
   await using view = await render(<DiskSafetySettings />);
   await expect.element(view.getByText(item.asset.path)).toBeVisible();
   await expect.element(view.getByText(/人工核验回收区和原路径/)).toBeVisible();

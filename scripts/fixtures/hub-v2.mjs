@@ -28,7 +28,7 @@ async function start(fixture, name, mode, extra = {}, { blocked = false } = {}) 
   const port = extra.YOTILE_BOTS_PORT ?? "0";
   const filename = path.join(home, "storage.db");
   const bots = path.join(home, "bots");
-  const env = { HOME: home, PATH: process.env.PATH, YOTILE_BOTS_MODE: mode, YOTILE_BOTS_STORAGE: "sqlite", YOTILE_BOTS_PORT: port,
+  const env = { HOME: home, PATH: process.env.PATH, YOTILE_BOTS_MODE: mode, YOTILE_BOTS_PORT: port,
     YOTILE_BOTS_DB_PATH: filename, YOTILE_BOTS_DIR: bots, YOTILE_BOTS_PROJECT_WRITES: "1", YOTILE_BOTS_DISABLE_SLEEP_TIMER: "1",
     YOTILE_ROUTINES_DISABLE_TIMER: "1", ...extra };
   const child = spawn(process.execPath, [daemon], { env, stdio: ["ignore", "pipe", "pipe"] });

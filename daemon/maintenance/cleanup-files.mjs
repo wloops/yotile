@@ -76,8 +76,12 @@ function worktreeCommand(operation, from, to, repository, identity, guard) {
   const common = (cwd) => git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").trim();
   if (common(from) !== common(repository)) fail(409, "工作树的主仓库已变更");
   if (git(from, "rev-parse", "--verify", "HEAD").trim() !== identity.head) fail(409, "工作树 HEAD 已变更");
-  if (operation !== "restore" && git(from, "status", "--porcelain=v1", "-z", "--untracked-files=all",
-    "--ignored=matching", "--ignore-submodules=none")) fail(409, "工作树存在修改、未跟踪或 ignored 文件");
+  if (git(from, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+    "--ignored=no", "--ignore-submodules=none")) fail(409, "工作树存在修改或未跟踪文件");
+  const lockPaths = git(from, "rev-parse", "--git-path", "index.lock", "--git-path", "MERGE_HEAD",
+    "--git-path", "CHERRY_PICK_HEAD", "--git-path", "REVERT_HEAD", "--git-path", "rebase-merge",
+    "--git-path", "rebase-apply", "--git-path", "sequencer", "--git-path", "BISECT_LOG");
+  if (lockPaths.trimEnd().split("\n").some((file) => entry(path.resolve(from, file)))) fail(409, "工作树正在执行 Git 操作");
   const source = entry(from);
   if (!source?.isDirectory() || String(source.dev) !== identity.dev || String(source.ino) !== identity.ino)
     fail(409, "工作树路径已变更");

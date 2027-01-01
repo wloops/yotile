@@ -10,7 +10,6 @@ import { randomUUID, createHash } from "node:crypto";
 import { createDeviceIdentity } from "./device-identity.mjs";
 import { botModelOptions } from "./bot-model-options.mjs";
 import { emptyDiskCheckReport } from "./maintenance/disk-check.mjs";
-import { createGitSync } from "./sync-git.mjs";
 import { SPACE_ID, createSpacesStore, readSpaceMembership } from "./spaces-store.mjs";
 import { createRoomStore } from "./rooms-store.mjs";
 import { createContextV1, scheduleDeferred } from "./context-v1.mjs";
@@ -53,6 +52,7 @@ import { DEFAULT_SLEEP_CONFIG, createMemorySleepScheduler } from "./memory-sleep
 import { searchFromUrl } from "./search-store.mjs";
 import { maintenanceConfigPath } from "./maintenance/config.mjs";
 import { startDiskCheckScheduler } from "./maintenance/scheduler.mjs";
+import { t3DatabasePath } from "./kernel/t3-receipt-observer.mjs";
 import { cleanupRoute, localCleanupHost, startCleanupService } from "./maintenance/cleanup-service.mjs";
 import { createRoutinesService } from "./routines/service.mjs";
 import { createRunStore } from "./routines/store.mjs";
@@ -81,7 +81,7 @@ const v1Sleep = process.env.YOTILE_BOTS_MEMORY_V1 === "1";
 const memoryPaused = () => currentLocal().memoryV1?.paused === true;
 const projectSyncStatus = () => {
   const sync = syncEngine.status();
-  return { ...sync, paused: memoryPaused(), ...(storage?.replica && sync.degraded ? { offline: true } : {}) };
+  return { ...sync, paused: memoryPaused(), ...(storage.replica && sync.degraded ? { offline: true } : {}) };
 };
 const activeMigrationLedger = () => currentLocal().memoryV1?.readMode === "project" && Array.isArray(currentLocal().memoryV1.ledger)
   ? currentLocal().memoryV1.ledger : [];
@@ -107,30 +107,30 @@ const publicRoot = path.resolve(process.env.YOTILE_BOTS_DIR ?? path.join(os.home
 const localStateFile = path.resolve(
   process.env.YOTILE_BOTS_LOCAL_STATE ?? path.join(path.dirname(publicRoot), "local.json"),
 );
-const sqliteEnabled = process.env.YOTILE_BOTS_STORAGE === "sqlite";
-const runtimeModule = sqliteEnabled ? await import("./storage/runtime.mjs") : null;
-const storageContract = sqliteEnabled ? await import("./storage/repository.mjs") : null;
-const protectCredential = storageContract?.protectCredential ?? (() => {});
-if (sqliteEnabled && configuredProjectTokens) {
+const runtimeModule = await import("./storage/runtime.mjs");
+const storageContract = await import("./storage/repository.mjs");
+const { protectCredential } = storageContract;
+if (configuredProjectTokens) {
   try { for (const token of Object.values(JSON.parse(configuredProjectTokens))) protectCredential(token); }
   catch { /* The existing project credential parser reports invalid configuration. */ }
 }
-const storage = runtimeModule?.createStorageRuntime({ publicRoot, localStateFile, canPublish: () => !memoryPaused() });
-if (storage) delete process.env.YOTILE_BOTS_HUB_TOKEN;
-const storageSearch = storage ? await import("./storage/search.mjs") : null;
-const hubProtocol = storage ? await import("./hub-server.mjs") : null;
-const scheduleOwnership = storage ? await import("./storage/schedule-ownership.mjs") : null;
-const receiptModule = storage ? await import("./kernel/t3-receipt-observer.mjs") : null;
-const observer = receiptModule && new receiptModule.T3ReceiptObserver(receiptModule.t3DatabasePath(os.homedir()));
-const { ControlledExecutionKernel } = storage && !storage.replica ? await import("./kernel/execution-kernel.mjs") : {};
+const storage = runtimeModule.createStorageRuntime({ publicRoot, localStateFile, canPublish: () => !memoryPaused() });
+const syncEngine = storage.syncEngine;
+delete process.env.YOTILE_BOTS_HUB_TOKEN;
+const storageSearch = await import("./storage/search.mjs");
+const hubProtocol = await import("./hub-server.mjs");
+const scheduleOwnership = await import("./storage/schedule-ownership.mjs");
+const receiptModule = await import("./kernel/t3-receipt-observer.mjs");
+const observer = new receiptModule.T3ReceiptObserver(receiptModule.t3DatabasePath(os.homedir()));
+const { ControlledExecutionKernel } = !storage.replica ? await import("./kernel/execution-kernel.mjs") : {};
 const kernel = ControlledExecutionKernel && new ControlledExecutionKernel({ repo: storage.repo, observer });
 const { createLocalT3Rpc } = await import("./kernel/t3-rpc.mjs");
-const t3 = storage && storage.mode !== "snapshot-follower"
+const t3 = storage.mode !== "snapshot-follower"
   ? createLocalT3Rpc({ home: os.homedir(), filename: observer.filename }) : undefined;
-const root = storage?.root ?? publicRoot;
+const root = storage.root;
 const sharedFile = path.join(root, "SHARED.md");
-const mediaRoot = storage ? path.join(root, "_rooms") : path.join(path.dirname(localStateFile), "room-media");
-const visiblePath = (file) => !storage || !file.startsWith(root + path.sep) ? file : publicRoot + file.slice(root.length);
+const mediaRoot = path.join(root, "_rooms");
+const visiblePath = (file) => !file.startsWith(root + path.sep) ? file : publicRoot + file.slice(root.length);
 // An operator can provision an existing Bot without restarting the daemon or opening private HTTP APIs.
 function readLocalCredentials() {
   const file = localStateFile + ".identities";
@@ -191,7 +191,6 @@ let local = fs.existsSync(localStateFile)
       version: 1,
       bots: {},
       projectPaths: {},
-      sync: { remote: "", autoSync: true },
     };
 const localEdits = new AsyncLocalStorage();
 const currentLocal = () => localEdits.getStore()?.active ? localEdits.getStore().value : local;
@@ -200,7 +199,7 @@ const projectHost = () => hostView()?.deviceId ?? localBindingKey;
 const hubDeviceId = () => currentLocal().deviceId ?? localBindingKey;
 const contextLedgerKey = localBindingKey + ":context";
 const bindingFields = ["bots", "projectPaths", "projectBindings", "projectBindingScopes", "rooms", "devices", "devicePairingEnabled", "hubHosts", "botCredentials", "roomRounds"];
-if (storage && !storage.replica) {
+if (!storage.replica) {
   const persisted = storage.repo.readRuntime("host_bindings", localBindingKey);
   if (persisted) local = { ...local, ...persisted };
   const contextV1 = storage.repo.readRuntime("context_deliveries", contextLedgerKey);
@@ -228,7 +227,7 @@ function persistLocal(next) {
 function saveLocal(next) {
   const edit = localEdits.getStore();
   if (edit?.active) { edit.value = next; return; }
-  if (storage && !storage.replica) {
+  if (!storage.replica) {
     const before = Object.fromEntries(runtimeState(local));
     const after = Object.fromEntries(runtimeState(next));
     if (JSON.stringify(before) !== JSON.stringify(after))
@@ -316,7 +315,6 @@ function load(dir) {
     next.bots[config.id] = binding;
     config = { id: config.id, ...profile(config, next), spaceId: config.spaceId };
     saveLocal(next);
-    if (!storage) atomic(path.join(dir, "bot.json"), jsonText(config));
   }
   const summary = {
     icon: "🤖",
@@ -338,15 +336,14 @@ function load(dir) {
   return {
     ...summary,
     dir: visiblePath(dir),
-    ...(storage ? { [internalDir]: dir } : {}),
+    [internalDir]: dir,
     instructions,
     memory,
     memoryHash: createHash("sha256").update(memory).digest("hex").slice(0, 12),
     latestLearned: parseMemory(memory).latestLearned,
     latestSleepNotice: sleepScheduler?.latestScheduledNotice(summary.id) ?? null,
     revision: createHash("sha256")
-      .update(JSON.stringify(storage ? [raw, instructions, memory, fileDigest(dir, "t3.json"), fileDigest(dir, "avatar.png"), fileDigest(dir, "avatar.svg")] :
-        [summary, instructions, memory]))
+      .update(JSON.stringify([raw, instructions, memory, fileDigest(dir, "t3.json"), fileDigest(dir, "avatar.png"), fileDigest(dir, "avatar.svg")]))
       .digest("hex"),
   };
 }
@@ -480,8 +477,6 @@ function avatar(dir, image) {
 function create(body, deviceId) {
   const id = randomUUID();
   const next = structuredClone(currentLocal());
-  const credential = !storage && !deviceId && body.issueCredential === true ? randomUUID() + randomUUID() : null;
-  if (credential) next.botCredentials = { ...next.botCredentials, [id]: sha256(credential) };
   if (deviceId) next.devices[deviceId].botIds.push(id);
   const config = {
     id,
@@ -499,7 +494,7 @@ function create(body, deviceId) {
     atomic(path.join(staging, "INSTRUCTIONS.md"), instructions);
     atomic(path.join(staging, "MEMORY.md"), validMemory(body.memory ?? emptyMemory));
     ensureMemorySearchSkill(staging, { botId: id, port });
-    ensureMemoryAuditSkill(staging, { botId: id, port, sqlite: Boolean(storage) });
+    ensureMemoryAuditSkill(staging, { botId: id, port, sqlite: true });
     avatar(staging, body.avatarImage);
     saveLocal(next);
     fs.renameSync(staging, dir);
@@ -507,8 +502,7 @@ function create(body, deviceId) {
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
   }
-  syncEngine.scheduleSync();
-  return { ...load(dir), ...(credential ? { creationCredential: credential } : {}) };
+  return load(dir);
 }
 function update(dir, body, controlled) {
   const previous = load(dir);
@@ -527,8 +521,7 @@ function update(dir, body, controlled) {
         fail(409, "Agent 未核验本机 T3 工作区");
       if (binding.projectId) assertUniqueNativeBinding(previous.id, binding, hostView().state.bots);
       hostView().state.nativeEnvironmentId = binding.environmentId;
-    } else if (storage) verifyNativeBinding(previous.id, binding, body);
-    else if (binding.projectId) assertUniqueNativeBinding(previous.id, binding, currentLocal().bots);
+    } else verifyNativeBinding(previous.id, binding, body);
   }
   if (hostView()) hostView().state.bots[previous.id] = binding;
   else next.bots[previous.id] = binding;
@@ -565,7 +558,6 @@ function update(dir, body, controlled) {
   const json = jsonText(config);
   if (json !== read(dir, "bot.json")) atomic(path.join(dir, "bot.json"), json);
   compose(dir);
-  syncEngine.scheduleSync();
   return load(dir);
 }
 const deviceRequest = Symbol("device request");
@@ -677,7 +669,6 @@ function resolveThreadHost(environmentId, remote = false, allowUnknownLocal = fa
 
 // The source authenticates the request. The thread's host owns its focus and delivery boundary.
 async function withThreadHost(environmentId, remote, action) {
-  if (!storage) return action(remote, false);
   const hostId = resolveThreadHost(environmentId, remote, true);
   if (hostId === projectHost()) return action(false, false);
   const source = hostView();
@@ -1056,36 +1047,7 @@ function* botProfiles({ strict = false } = {}) {
   }
 }
 
-function composeSpace(spaceId) {
-  for (const { dir, config } of botProfiles()) {
-    // Use the stored reference so deleting the space also removes its old prompt block.
-    if (!SPACE_ID.test(config?.spaceId) || (spaceId && config.spaceId !== spaceId)) continue;
-    try {
-      if (!storage) compose(dir);
-    } catch (error) {
-      if (error.code !== "ENOENT") reportComposeError(config.id, error);
-    }
-  }
-}
-
 const reportComposeError = (id, error) => console.error("[bots]", id, error.message);
-function composeAll({ strict = false } = {}) {
-  if (!fs.existsSync(root) || storage) return;
-  let firstError;
-  for (const e of listDirs()) {
-    try {
-      const dir = directory(e.name);
-      ensureMemorySearchSkill(dir, { botId: e.name, port });
-      ensureMemoryAuditSkill(dir, { botId: e.name, port });
-      compose(dir);
-    } catch (error) {
-      if (error.status === 404 || error.code === "ENOENT") continue;
-      reportComposeError(e.name, error);
-      firstError ??= error;
-    }
-  }
-  if (strict && firstError) throw firstError;
-}
 function matchProjects(body) {
   if (!Array.isArray(body.projects)) fail(400, "项目列表无效");
   const cache = new Map();
@@ -1118,28 +1080,17 @@ function matchProjects(body) {
   }
   if (found.size) {
     saveLocal({ ...currentLocal(), projectPaths: { ...currentLocal().projectPaths, ...Object.fromEntries(found) } });
-    if (!storage) for (const dir of affected) compose(dir);
   }
   return { matched: found.size, updated: affected.size };
 }
 let sleepScheduler;
 let routines;
-const syncEngine = storage?.syncEngine ?? createGitSync({
-  root,
-  getConfig: () => currentLocal().sync,
-  canSync: () => !memoryPaused(),
-  setConfig: (sync) => saveLocal({ ...currentLocal(), sync }),
-  onWorktreeChanged(succeeded) {
-    try { composeAll({ strict: succeeded }); }
-    finally { routines?.refresh(); }
-  },
-});
 const projectStore = createProjectsStore({
   root, publicRoot, spaceStore, getLocal: () => currentLocal(), saveLocal,
-  getSyncStatus: projectSyncStatus, scheduleSync: () => syncEngine.scheduleSync(),
+  getSyncStatus: projectSyncStatus,
   writesEnabled: projectWrites,
 });
-const deliveryService = storage && !storage.replica && createDeliveryService({
+const deliveryService = !storage.replica && createDeliveryService({
   storage, projectStore, getSyncStatus: projectSyncStatus, writesEnabled: projectWrites,
   resolveTracker: createDeliveryTrackerResolver({ publicRoot, home: os.homedir(),
     filename: path.resolve(process.env.YOTILE_BOTS_DELIVERY_TRACKERS ?? path.join(path.dirname(localStateFile), "delivery-trackers.json")) }),
@@ -1216,28 +1167,27 @@ function sqliteRoutineRuns() {
 }
 routines = createRoutinesService({
   root, home: os.homedir(), stateFile: routineStateFile,
-  runStore: storage && !storage.replica ? sqliteRoutineRuns() : undefined,
+  runStore: !storage.replica ? sqliteRoutineRuns() : undefined,
   kernel, spaceStore,
   authorizeRun: (botId, authorization) => {
     if (authorization?.device && !deviceIdentity.scope(authorization.device).includes(botId)) fail(403, "定时任务授权已撤回");
   },
   runner: kernel ? createT3Runner({ home: os.homedir(), scopedRpc: t3 }) : undefined,
-  verifyConnectivity: storage?.verifyConnectivity,
-  directory, workspaceFor: storage ? visiblePath : undefined, listBotIds: () => listDirs().map(({ name }) => name), getDeviceId: () => currentLocal().deviceId,
+  verifyConnectivity: storage.verifyConnectivity,
+  directory, workspaceFor: visiblePath, listBotIds: () => listDirs().map(({ name }) => name), getDeviceId: () => currentLocal().deviceId,
   projectStore, getLocal: () => currentLocal(), getSyncStatus: projectSyncStatus, migrationLedger: activeMigrationLedger,
-  stable: syncEngine.withStableWorktree, detach: storage?.detach, onChanged: () => syncEngine.scheduleSync(),
-  disabled: Boolean(storage?.replica) || process.env.YOTILE_ROUTINES_DISABLE_TIMER === "1",
+  stable: syncEngine.withStableWorktree, detach: storage.detach,
+  disabled: Boolean(storage.replica) || process.env.YOTILE_ROUTINES_DISABLE_TIMER === "1",
 });
 const sleepJob = (field, id) => ({ kind: field === "projectId" ? "project_sleep" : "memory_sleep", ownerId: id, id });
 sleepScheduler = createMemorySleepScheduler({
   ...(v1Sleep ? {
     getDeviceId: () => currentLocal().deviceId,
     listProjects: () => projectWrites && !memoryPaused() && !syncEngine.status().conflict ? projectStore.sleepTargets() : [],
-    onProjectChanged: () => syncEngine.scheduleSync(),
-    getSyncStatus: () => ({ ...projectSyncStatus(), busy: syncEngine.worktreeBusy() }),
+    getSyncStatus: projectSyncStatus,
   } : {}),
   listBots: () => {
-    if (syncEngine.worktreeBusy() || memoryPaused()) return [];
+    if (memoryPaused()) return [];
     const protectedBots = new Set(activeMigrationLedger().filter((entry) => entry.sourceFile === entry.botId + "/MEMORY.md").map((entry) => entry.botId));
     return listDirs().filter((e) => !protectedBots.has(e.name)).map((e) => ({ id: e.name, dir: path.join(root, e.name) }));
   },
@@ -1251,12 +1201,11 @@ sleepScheduler = createMemorySleepScheduler({
     } catch (error) {
       if (error.status !== 404 && error.code !== "ENOENT") console.error(error.message);
     }
-    syncEngine.scheduleSync();
   },
-  commit: storage ? (work) => storage.commit(work, "daemon:memory-sleep") : undefined,
+  commit: (work) => storage.commit(work, "daemon:memory-sleep"),
   control: kernel && ((field, id, slot, authorize, work) => kernel.runLocal(sleepJob(field, id), { slot, authorize, work })),
   retryPending: kernel ? (field, id) => kernel.retryPending(sleepJob(field, id)) : undefined,
-  disableTimers: Boolean(storage?.replica) || process.env.YOTILE_BOTS_DISABLE_SLEEP_TIMER === "1",
+  disableTimers: Boolean(storage.replica) || process.env.YOTILE_BOTS_DISABLE_SLEEP_TIMER === "1",
 });
 const pipelinesConfigFile = path.resolve(
   process.env.YOTILE_BOTS_PIPELINES_CONFIG?.replace(/^~(?=\/)/, os.homedir()) ?? path.join(os.homedir(), ".yotile/pipelines.json"),
@@ -1277,9 +1226,9 @@ if (fs.existsSync(pipelinesConfigFile)) {
       import("./pipelines/service.mjs"), import("./pipelines/workspace.mjs"), import("./pipelines/state.mjs"),
     ]);
     const workspace = createWorkspaceReader({ root, home: os.homedir(), getLocal: () => currentLocal(), projectStore,
-      publicRoot, stable: syncEngine.withStableWorktree, assertFresh: storage?.assertFreshAuthorization, checkAccess: () => assertCurrentProjectAuthorization(projectSyncStatus()) });
+      publicRoot, stable: syncEngine.withStableWorktree, assertFresh: storage.assertFreshAuthorization, checkAccess: () => assertCurrentProjectAuthorization(projectSyncStatus()) });
     const pipelineKey = (dir) => localBindingKey + ":pipelines:" + sha256(dir);
-    const stateStore = storage && !storage.replica ? {
+    const stateStore = !storage.replica ? {
       read: (dir) => storage.repo.readRuntime("job_runs", pipelineKey(dir)) ?? pipelineState.readState(dir),
       save(dir, state) {
         storage.repo.updateRuntime("job_runs", pipelineKey(dir), "daemon:pipelines", () => state,
@@ -1292,12 +1241,12 @@ if (fs.existsSync(pipelinesConfigFile)) {
     const handoffObserver = observer ?? new T3ReceiptObserver(path.join(os.homedir(), ".t3/userdata/statev2.sqlite"));
     const handoffRpc = t3 ?? createLocalT3Rpc({ home: os.homedir(), filename: handoffObserver.filename });
     const notify = createLocalPipelineHandoff({ observer: handoffObserver, rpc: handoffRpc, publicRoot, projectStore,
-      botBinding, projectSessions: (id) => storage?.repo.projectSessions(id, projectHost()) });
+      botBinding, projectSessions: (id) => storage.repo.projectSessions(id, projectHost()) });
     pipelineService = await createPipelineService({ path: pipelinesConfigFile, home: os.homedir(), root: publicRoot, workspace, stateStore, kernel,
       observerFor: (pipeline) => new T3ReceiptObserver(pipelineDatabase(pipeline)),
       rpcFor: (pipeline) => createLocalT3Rpc({ home: os.homedir(), filename: pipelineDatabase(pipeline),
         env: { ...process.env, YOTILE_ROUTINES_T3_EXECUTABLE: pipeline.t3.executable.replace(/^~(?=\/)/, os.homedir()) } }),
-      notify, keepDisabled: true, passive: Boolean(storage?.replica),
+      notify, keepDisabled: true, passive: Boolean(storage.replica),
       getDeviceId: () => currentLocal().deviceId });
   } catch {
     console.error("[pipelines] 配置无法读取或无效，流水线未启动");
@@ -1306,7 +1255,7 @@ if (fs.existsSync(pipelinesConfigFile)) {
 const roomStore = createRoomStore({
   root,
   spaceStore,
-  mediaRoot, nestedMedia: Boolean(storage),
+  mediaRoot, nestedMedia: true,
   getLocalRooms: () => hostView() ? hostView().state.rooms ?? {} : currentLocal().rooms ?? {},
   setLocalRooms: (rooms) => {
     if (hostView()) hostView().state.rooms = rooms;
@@ -1320,12 +1269,11 @@ const roomStore = createRoomStore({
         return [b.id, b];
       }),
     ),
-  scheduleSync: () => syncEngine.scheduleSync(),
 });
 
 // Only an unconfigured installation can use the original single-owner private scope.
 function legacyInstallation() {
-  return !storage?.replica && !authenticateProject.configured && !projectWrites && !v1Sleep &&
+  return !storage.replica && !authenticateProject.configured && !projectWrites && !v1Sleep &&
     !currentLocal().devicePairingEnabled && !Object.keys(currentLocal().botCredentials ?? {}).length && !fs.existsSync(localStateFile + ".identities") &&
     !currentLocal().memoryV1 && !currentLocal().contextV1?.scopes && !currentLocal().contextV1?.threads &&
     !fs.lstatSync(path.join(root, "_projects"), { throwIfNoEntry: false });
@@ -1351,7 +1299,7 @@ function assertOrdinaryTurnBinding(bot, { environmentId, threadId, projectId, re
 function authorizeTurn(who, { history = false, ignoreTopic = false, onRoomLaneMismatch } = {}) {
   const { channel, environmentId, threadId, projectId, remote, authenticated, roomId } = who;
   if (channel === "schedule") fail(403, scheduleDeferred);
-  if (authenticated) storage?.assertFreshAuthorization();
+  if (authenticated) storage.assertFreshAuthorization();
   const bot = load(directory(who.botId));
   const room = channel === "room" ? roomStore.contextAudience(roomId, bot.id) : null;
   if (room) {
@@ -1371,7 +1319,7 @@ function authorizeTurn(who, { history = false, ignoreTopic = false, onRoomLaneMi
   const requestedSpace = room ? room.spaceId : bot.spaceId;
   const spaceVisible = authenticated && requestedSpace && bot.spaceId === requestedSpace &&
     recipients.every((id) => load(directory(id)).spaceId === requestedSpace);
-  const threadFocus = authenticated && channel === "private" ? storage?.repo.threadFocus(projectHost(), environmentId, threadId) : null;
+  const threadFocus = authenticated && channel === "private" ? storage.repo.threadFocus(projectHost(), environmentId, threadId) : null;
   if (threadFocus && threadFocus.bot_id !== bot.id) fail(409, "会话绑定不一致");
   return {
     bot, accessScope: JSON.stringify([authenticated, room?.spaceId, ignoreTopic ? null : room?.topicId, room?.audienceEpoch, [...recipients].sort()]),
@@ -1411,7 +1359,7 @@ async function legacyPrivateSnapshot(bot, query, remote) {
     remote && "当前在远端设备执行，请在目标设备核对工作区和分支。",
   ].filter(Boolean).join("\n\n");
   const recall = await buildTurnRecall(bot[internalDir] ?? bot.dir, typeof query === "string" ? query.slice(0, 2000) : "", {
-    ...recent, ...(storage ? { search: (_dir, q, options) => indexedBotMemory(bot.id, q, options) } : {}),
+    ...recent, search: (_dir, q, options) => indexedBotMemory(bot.id, q, options),
   });
   return { instructions, revision: sha256(instructions), recall: recall.text || null, recallHits: recall.hits.length, recallMode: recall.mode };
 }
@@ -1419,16 +1367,16 @@ async function legacyPrivateSnapshot(bot, query, remote) {
 const contextV1 = createContextV1({
   root, authorize: authorizeTurn,
   canObserveDelivery: (who) => !who.remote && (hostView()?.observesDelivery ?? Boolean(deliveryQueue)),
-  candidateFiles: storage ? (scope, query) => {
+  candidateFiles: (scope, query) => {
     const prefix = scope.role === "bot" ? scope.id : "_projects/" + scope.id;
     const files = indexedMemoryFiles(query, { scope: scope.role === "bot" ? "bot" : "project", scopeIds: [scope.id] });
     return files && new Set([...files].map((key) => key.slice(prefix.length + 1)));
-  } : undefined,
+  },
   load: () => hostView() ? hostView().state.contextV1 : currentLocal().contextV1,
   save: (contextV1) => {
     if (hostView()) hostView().state.contextV1 = contextV1;
     else {
-      if (storage && !storage.replica && !localEdits.getStore()?.active)
+      if (!storage.replica && !localEdits.getStore()?.active)
         storage.repo.updateRuntime("context_deliveries", contextLedgerKey, "daemon:context", () => contextV1);
       saveLocal({ ...currentLocal(), contextV1 });
     }
@@ -1597,25 +1545,23 @@ function upgradedAuditSkill(id, previous) {
   return previous;
 }
 
-if (storage) {
-  storage.setProjection((id) => contextV1.stableCore({ bot: load(directory(id)) }), () => {
-    const result = [];
-    for (const { name: id } of listDirs()) {
-      const dir = directory(id);
-      for (const relative of [".agents/skills/memory-search/SKILL.md"]) {
-        const filename = path.join(dir, relative);
-        if (fs.lstatSync(filename, { throwIfNoEntry: false })?.isFile())
-          result.push({ key: id + "/" + relative, kind: "text", content: fs.readFileSync(filename) });
-      }
-      const audit = id + "/.agents/skills/memory-audit/SKILL.md";
-      const custom = storage.repo.getDocument(audit);
-      const previous = custom ? Buffer.from(custom.content).toString() : "";
-      const content = upgradedAuditSkill(id, previous);
-      if (content !== previous) result.push({ key: audit, kind: "text", content });
+storage.setProjection((id) => contextV1.stableCore({ bot: load(directory(id)) }), () => {
+  const result = [];
+  for (const { name: id } of listDirs()) {
+    const dir = directory(id);
+    for (const relative of [".agents/skills/memory-search/SKILL.md"]) {
+      const filename = path.join(dir, relative);
+      if (fs.lstatSync(filename, { throwIfNoEntry: false })?.isFile())
+        result.push({ key: id + "/" + relative, kind: "text", content: fs.readFileSync(filename) });
     }
-    return result;
-  });
-} else if (!syncEngine.worktreeBusy()) composeAll({ strict: true });
+    const audit = id + "/.agents/skills/memory-audit/SKILL.md";
+    const custom = storage.repo.getDocument(audit);
+    const previous = custom ? Buffer.from(custom.content).toString() : "";
+    const content = upgradedAuditSkill(id, previous);
+    if (content !== previous) result.push({ key: audit, kind: "text", content });
+  }
+  return result;
+});
 
 function turnIdentity(req, botId) {
   if (req.headers.authorization === undefined) return false;
@@ -1718,7 +1664,7 @@ function rememberFromChat(req, id, body) {
       return requestConfirmation(true);
     }
     const next = validMemory(md.slice(0, start) + eol + "- " + content + eol + md.slice(start));
-    if (target === "bot") { atomic(memFile, next); syncEngine.scheduleSync(); }
+    if (target === "bot") atomic(memFile, next);
     else doc(target, { botId: id, revision: snapshot.revision, content: next, confirmed: true, confirmPinned: true });
   }
   const name = options.find((entry) => entry.id === target)?.name;
@@ -1831,98 +1777,10 @@ function deleteSpace(id, body) {
     if (failures.length) fail(500, error.message + "。以下文件回滚失败：" + failures.join("；"));
     throw error;
   }
-  syncEngine.scheduleSync();
 }
 
-const watcher = storage ? null : fs.watch(root, { recursive: true }, (_, filename) => {
-  if (!filename || filename === ".git" || filename.startsWith(".git" + path.sep)) return;
-  // Recompose from the final checkout, including after a conflict is rolled back.
-  if (syncEngine.worktreeBusy()) return;
-  if (filename === "SHARED.md") {
-    try {
-      if (!fs.existsSync(root)) return;
-      composeAll();
-      syncEngine.scheduleSync();
-    } catch (error) {
-      if (error.status !== 404 && error.code !== "ENOENT") console.error(error.message);
-    }
-    return;
-  }
-  const parts = filename.split(path.sep);
-  if (parts[0] === "_playbooks") {
-    composeAll();
-    syncEngine.scheduleSync();
-    return;
-  }
-  if (parts[0] === "_projects") {
-    if (parts.length === 1 || uuid.test(parts[1])) syncEngine.scheduleSync();
-    return;
-  }
-  if (parts[0] === "_spaces") {
-    const [, id, file] = parts;
-    // A batch rename or external deletion can deliver only the parent event.
-    const parentChanged = parts.length === 1;
-    const spaceChanged = SPACE_ID.test(id) && (parts.length === 2 ||
-      (parts.length === 3 && (file === "space.json" || file === "SHARED.md")));
-    if (!parentChanged && !spaceChanged) return;
-    try {
-      composeSpace(id);
-      syncEngine.scheduleSync();
-    } catch (error) {
-      if (error.code !== "ENOENT") console.error("[spaces]", error.message);
-    }
-    return;
-  }
-  if (
-    parts[0] === "_rooms" &&
-    parts.length === 3 &&
-    uuid.test(parts[1]) &&
-    (parts[2] === "room.json" || parts[2] === "messages.jsonl")
-  ) {
-    syncEngine.scheduleSync();
-    return;
-  }
-  const [id, first, second] = parts;
-  if (!uuid.test(id)) return;
-  if (parts.length === 1 || (parts.length === 2 && first === "routines.json")) {
-    routines.refresh();
-    syncEngine.scheduleSync();
-    return;
-  }
-  if (parts.length === 2 && managed.includes(first)) {
-    try {
-      compose(directory(id));
-      syncEngine.scheduleSync();
-    } catch (error) {
-      if (error.status !== 404) reportComposeError(id, error);
-    }
-    return;
-  }
-  if (parts.length === 2 && first === "STATE.md") {
-    syncEngine.scheduleSync();
-    return;
-  }
-  if (first === ".agents") {
-    syncEngine.scheduleSync();
-    return;
-  }
-  if (parts.length === 3 && second && !second.startsWith(".")) {
-    try {
-      if (first === "memory" && second.endsWith(".md")) {
-        syncEngine.scheduleSync();
-      } else if (
-        (first === "people" && second.endsWith(".md")) ||
-        (first === "archive" && second === "memory-archive.jsonl")
-      ) {
-        syncEngine.scheduleSync();
-      }
-    } catch (error) {
-      if (error.status !== 404 && error.code !== "ENOENT") reportComposeError(id, error);
-    }
-  }
-});
-const diskCheck = startDiskCheckScheduler(maintenanceConfigPath(), { protectedRoots: storage ? [publicRoot, root, storage.filename] : [root], keepDisabled: true,
-  passive: Boolean(storage?.replica), control: kernel && ((trigger, start, authorize, work) => kernel.runLocal(
+const diskCheck = startDiskCheckScheduler(maintenanceConfigPath(), { protectedRoots: [publicRoot, root, storage.filename], keepDisabled: true,
+  passive: Boolean(storage.replica), control: kernel && ((trigger, start, authorize, work) => kernel.runLocal(
     { kind: "disk", ownerId: localBindingKey, id: "disk-check" }, { slot: trigger === "scheduled" ? start.getTime() : null, authorize, work })),
 });
 const cleanupOwner = process.env.YOTILE_BOTS_CLEANUP_OWNER_DEVICE_ID;
@@ -1935,19 +1793,19 @@ function cleanupActor(req) {
   return null;
 }
 async function initializeCleanup() {
-  if (storage?.mode === "snapshot-follower" || !/^[a-f0-9-]{36}$/.test(cleanupOwner ?? "")) return null;
+  if (storage.mode === "snapshot-follower" || !/^[a-f0-9-]{36}$/.test(cleanupOwner ?? "")) return null;
   const home = fs.realpathSync(os.homedir());
   const host = localCleanupHost(home);
   if (!host) return null;
-  // Keep execution disconnected until T3 can hold its workspace lease throughout the mutation
-  // and the Git origin and reverse-reference inventory can be attested on this host.
   const evidenceUrl = new URL("./maintenance/cleanup-evidence.mjs", import.meta.url);
   const evidence = fs.existsSync(evidenceUrl) ? await import(evidenceUrl.href) : {};
   const options = { home, host };
   return startCleanupService({ home, host,
+    worktreesRoot: path.join(path.dirname(path.dirname(t3DatabasePath(home))), "worktrees"),
+    inspect: evidence.createCleanupInspector?.(options),
     collect: evidence.collectCleanupEvidence && (() => evidence.collectCleanupEvidence(options)),
     authorizeOwner: isCleanupOwner, authorizeAutomation: () => isCleanupOwner(cleanupOwner),
-    protectedRoots: [publicRoot, root, ...(storage ? [storage.filename] : [])],
+    protectedRoots: [publicRoot, root, storage.filename],
   });
 }
 const cleanup = await initializeCleanup().catch((error) => {
@@ -2132,7 +1990,7 @@ async function handleRequest(req, res) {
       const [, botId, pipelineId, operation] = pipelineRoute;
       if (!req[deviceRequest]) fail(401, "流水线需要已配对设备签名");
       const guard = () => {
-        storage?.assertFreshAuthorization();
+        storage.assertFreshAuthorization();
         actorFor(req, botId);
         directory(botId);
       };
@@ -2210,35 +2068,15 @@ async function handleRequest(req, res) {
     }
     if (req.url === "/bots/sync") {
       if (req.method === "GET") return json(200, syncEngine.status());
-      if (storage) {
-        if (req.method === "POST") return await storageManagement(req, new URL("http://localhost/bots/storage/snapshot"), json);
-        fail(405, "SQLite 存储设置由本机服务配置管理");
-      }
-      if (req.method === "POST") {
-        if (memoryPaused()) fail(409, "迁移期间已暂停发布");
-        return json(200, await syncEngine.sync());
-      }
-      if (req.method === "PUT") {
-        const { remote, autoSync } = await payload(req);
-        const config = {};
-        if (remote !== undefined) {
-          config.remote = string(remote, 4096, "remote").trim();
-          if (/^[\s-]|[\r\n]/.test(config.remote)) fail(400, "无效 remote");
-        }
-        if (autoSync !== undefined) {
-          if (typeof autoSync !== "boolean") fail(400, "无效 autoSync");
-          config.autoSync = autoSync;
-        }
-        return json(200, syncEngine.configure(config));
-      }
-      fail(405, "不支持该操作");
+      if (req.method === "POST") return await storageManagement(req, new URL("http://localhost/bots/storage/snapshot"), json);
+      fail(405, "SQLite 存储设置由本机服务配置管理");
     }
-    if (storage && new URL(req.url, "http://localhost").pathname === "/bots/storage/snapshot")
+    if (new URL(req.url, "http://localhost").pathname === "/bots/storage/snapshot")
       return await storageManagement(req, new URL(req.url, "http://localhost"), json);
     await syncEngine.withStableWorktree(handleBotRequest);
   } catch (error) {
-    json(error.status ?? 500, { error: storage && !error.status ? "Bot storage operation failed" : error.message,
-      ...(storage && error.status && error.code ? { code: error.code } : {}) });
+    json(error.status ?? 500, { error: !error.status ? "Bot storage operation failed" : error.message,
+      ...(error.status && error.code ? { code: error.code } : {}) });
   }
   async function handleBotRequest() {
     if (req.url === "/bots/shared") {
@@ -2249,8 +2087,6 @@ async function handleRequest(req, res) {
         if (currentLocal().devicePairingEnabled || authenticateProject.configured || req.headers.authorization !== undefined) {
           authorizeRuleWrite(req);
           contextV1.rules.write("shared", { ...body, expectedRevision: body.revision });
-          composeAll();
-          syncEngine.scheduleSync();
           return json(200, sharedDoc());
         }
         const current = sharedDoc();
@@ -2259,8 +2095,6 @@ async function handleRequest(req, res) {
         const content = string(body.content ?? "", 256_000, "content");
         if (content !== current.content || !fs.existsSync(sharedFile)) {
           atomic(sharedFile, content);
-          composeAll();
-          syncEngine.scheduleSync();
         }
         return json(200, sharedDoc());
       }
@@ -2271,11 +2105,11 @@ async function handleRequest(req, res) {
     if (req.url === "/bots" && req.method === "GET")
       return json(200, {
         root: publicRoot,
-        ...(storage ? { storageMode: storage.mode } : {}),
+        storageMode: storage.mode,
         spaces: spaceStore.list(),
         bots: listDirs().map((e) => {
           const { instructions, memory, ...summary } = load(directory(e.name));
-          if (storage?.replica || !legacyPrivateApi || activeMigrationLedger().some((entry) => entry.botId === e.name)) {
+          if (storage.replica || !legacyPrivateApi || activeMigrationLedger().some((entry) => entry.botId === e.name)) {
             delete summary.latestLearned;
             delete summary.latestSleepNotice;
             delete summary.memoryHash;
@@ -2288,10 +2122,10 @@ async function handleRequest(req, res) {
       return json(201, create(await payload(req), req[deviceRequest]));
     }
     const url = new URL(req.url, "http://localhost");
-    const delivery = runtimeModule?.deliveryRoute.exec(url.pathname);
+    const delivery = runtimeModule.deliveryRoute.exec(url.pathname);
     if (delivery) return await deliveryRequest(req, url, json, delivery);
     const botResource = /^\/bots\/([a-f0-9-]{36})(?:\/(file|files|memory)(?:\/|$)|$)/.exec(url.pathname);
-    const restricted = storage?.replica || currentLocal().devicePairingEnabled || !legacyPrivateApi || req.headers.authorization !== undefined ||
+    const restricted = storage.replica || currentLocal().devicePairingEnabled || !legacyPrivateApi || req.headers.authorization !== undefined ||
       (botResource && Object.hasOwn(currentLocal().botCredentials ?? {}, botResource[1])) ||
       (botResource && activeMigrationLedger().some((entry) => entry.botId === botResource[1]));
     const writesHostSleep = req.method === "PUT" && /^\/bots\/[a-f0-9-]{36}\/memory\/sleep\/config$/.test(url.pathname);
@@ -2304,9 +2138,9 @@ async function handleRequest(req, res) {
     if (!writesHostSleep && memoryPaused() && ["PUT", "PATCH", "DELETE", "POST"].includes(req.method) &&
         /^\/bots\/[a-f0-9-]{36}(?:\/memory(?:\/|$)|\/file$|$)/.test(url.pathname))
       fail(409, "迁移期间已暂停旧记忆写入");
-    if (storage && (url.pathname.startsWith("/bots/storage/") || url.pathname.startsWith("/bots/revisions")) &&
+    if ((url.pathname.startsWith("/bots/storage/") || url.pathname.startsWith("/bots/revisions")) &&
         await storageManagement(req, url, json) !== false) return;
-    const focusRoute = runtimeModule?.threadFocusRoute.exec(url.pathname);
+    const focusRoute = runtimeModule.threadFocusRoute.exec(url.pathname);
     if (focusRoute) return await threadFocusRequest(req, url, json, focusRoute[1]);
     const hasBody =
       Boolean(req.headers["transfer-encoding"]) || Number(req.headers["content-length"]) > 0;
@@ -2355,8 +2189,6 @@ async function handleRequest(req, res) {
         const body = await payload(req);
         authorizeRuleWrite(req);
         const result = contextV1.rules.write(id, body);
-        composeAll();
-        syncEngine.scheduleSync();
         return json(200, result);
       }
       fail(405, "不支持该操作");
@@ -2376,13 +2208,13 @@ async function handleRequest(req, res) {
         const project = projectStore.allowed(id, botId);
         if (project.permission !== "owner") fail(403, "仅主责可整理项目记忆");
         if (project.status !== "active") fail(409, "项目已暂停或归档");
-        if (body) {
-          if (body.confirmed !== true) fail(403, "请明确确认整理");
-          if (memoryDoc().revision !== body.revision) fail(409, "项目或记忆已更新，请重新预览");
-        }
         return true;
       };
       check();
+      if (body) {
+        if (body.confirmed !== true) fail(403, "请明确确认整理");
+        if (memoryDoc().revision !== body.revision) fail(409, "项目或记忆已更新，请重新预览");
+      }
       if (operation === "status") return json(200, sleepScheduler.status(id, "project"));
       if (operation === "preview") {
         const doc = memoryDoc();
@@ -2413,7 +2245,6 @@ async function handleRequest(req, res) {
       }
       if (req.method === "POST") {
         const doc = spaceStore.create(await payload(req));
-        syncEngine.scheduleSync();
         return json(201, withSpaceCounts(doc));
       }
       fail(405, "不支持该操作");
@@ -2425,8 +2256,6 @@ async function handleRequest(req, res) {
         return json(200, withSpaceCounts(spaceStore.readDoc(id, { strict: true }), spaceCounts()));
       if (req.method === "PATCH") {
         const doc = spaceStore.update(id, await payload(req));
-        composeSpace(id);
-        syncEngine.scheduleSync();
         return json(200, withSpaceCounts(doc, spaceCounts()));
       }
       if (req.method === "DELETE") {
@@ -2445,7 +2274,7 @@ async function handleRequest(req, res) {
           rooms: roomStore.listRooms().filter((room) => room.memberBotIds.includes(actor)) } : {}),
         readRoomMessages: (roomId) => roomStore.getRoom(roomId, { limit: 2000 }).messages,
         suppressedSources: suppressedMigrationSources(),
-        indexed: storage ? indexedMemoryFiles(url.searchParams.get("q")) : null,
+        indexed: indexedMemoryFiles(url.searchParams.get("q")),
       }));
     }
     if (url.pathname === "/bots/rooms") {
@@ -2582,16 +2411,14 @@ async function handleRequest(req, res) {
       if (listing ? req.method !== "GET" : !["GET", "PUT", "DELETE"].includes(req.method))
         fail(405, "不支持该操作");
       const body =
-        req.method === "PUT" || (req.method === "DELETE" && (req.headers["content-length"] > 0 || (storage && hasBody)))
+        req.method === "PUT" || (req.method === "DELETE" && (req.headers["content-length"] > 0 || hasBody))
           ? await payload(req)
           : {};
       if (req.method === "PUT" || req.method === "DELETE") {
         const inputPath = url.searchParams.get("path") ?? "";
-        if (storage) {
-          if (!storageContract.treePath(files[1] + "/" + inputPath)) fail(400, "Invalid synchronized file path");
-          const credential = /^Bearer ([A-Za-z0-9._~-]{32,256})$/.exec(req.headers.authorization ?? "")?.[1];
-          storageContract.validateWritePayload({ path: inputPath }, credential);
-        }
+        if (!storageContract.treePath(files[1] + "/" + inputPath)) fail(400, "Invalid synchronized file path");
+        const credential = /^Bearer ([A-Za-z0-9._~-]{32,256})$/.exec(req.headers.authorization ?? "")?.[1];
+        storageContract.validateWritePayload({ path: inputPath }, credential);
         const rel = path.posix
           .normalize((url.searchParams.get("path") ?? "").replace(/\\/g, "/"))
           .replace(/^\/+/, "");
@@ -2604,11 +2431,10 @@ async function handleRequest(req, res) {
         action: listing ? "list" : req.method,
         body,
       });
-      if (storage && !listing && req.method === "GET" && url.searchParams.get("path") === ".agents/skills/memory-audit/SKILL.md") {
+      if (!listing && req.method === "GET" && url.searchParams.get("path") === ".agents/skills/memory-audit/SKILL.md") {
         const content = upgradedAuditSkill(files[1], result.content);
         if (content !== result.content) result = { ...result, content };
       }
-      if (["PUT", "DELETE"].includes(req.method)) syncEngine.scheduleSync();
       return json(200, result);
     }
     const decodeSegment = (segment, label) => {
@@ -2666,7 +2492,6 @@ async function handleRequest(req, res) {
       const content = exists ? md : validMemory(md.slice(0, start) + eol + "- " + fact + eol + md.slice(start));
       if (!exists) {
         atomic(path.join(dir, "MEMORY.md"), content);
-        syncEngine.scheduleSync();
       }
       return json(200, { scope: "bot", botId: id, type: "pinned", path: "MEMORY.md", revision: sha256(content), added: !exists });
     }
@@ -2678,14 +2503,12 @@ async function handleRequest(req, res) {
         const body = await payload(req);
         assertLegacyWritable(memState[1], "STATE.md");
         const doc = writeWorkingState(dir, body.content ?? "", body.revision);
-        syncEngine.scheduleSync();
         return json(200, doc);
       }
       if (req.method === "DELETE") {
         const body = hasBody ? await payload(req) : {};
         assertLegacyWritable(memState[1], "STATE.md");
         const result = deleteWorkingState(dir, body.revision);
-        syncEngine.scheduleSync();
         return json(200, result);
       }
       fail(405, "不支持该操作");
@@ -2693,14 +2516,12 @@ async function handleRequest(req, res) {
     const memSearch = /^\/bots\/([a-f0-9-]+)\/memory\/search$/.exec(url.pathname);
     if (memSearch) {
       if (req.method !== "GET") fail(405, "不支持该操作");
-      const dir = directory(memSearch[1]);
       const q = (url.searchParams.get("q") ?? "").trim();
       if (!q) fail(400, "缺少搜索关键词 q");
       const limit = Number(url.searchParams.get("limit") ?? 20);
       const includeArchive = url.searchParams.get("archive") === "1";
       const suppressedSources = suppressedMigrationSources().get(memSearch[1]);
-      const result = await (storage ? indexedBotMemory(memSearch[1], q, { limit, includeArchive, suppressedSources }) :
-        searchBotMemory(dir, q, { limit, includeArchive, suppressedSources }));
+      const result = await indexedBotMemory(memSearch[1], q, { limit, includeArchive, suppressedSources });
       return json(200, {
         query: q,
         results: result.hits,
@@ -2722,14 +2543,12 @@ async function handleRequest(req, res) {
         const body = await payload(req);
         assertLegacyWritable(memNote[1], "memory/" + date + ".md");
         const doc = writeDailyNote(dir, date, body.content ?? "", body.revision);
-        syncEngine.scheduleSync();
         return json(200, doc);
       }
       if (req.method === "DELETE") {
         const body = hasBody ? await payload(req) : {};
         assertLegacyWritable(memNote[1], "memory/" + date + ".md");
         const result = deleteDailyNote(dir, date, body.revision);
-        syncEngine.scheduleSync();
         return json(200, result);
       }
       fail(405, "不支持该操作");
@@ -2747,13 +2566,11 @@ async function handleRequest(req, res) {
       if (req.method === "PUT") {
         const body = await payload(req);
         const doc = writePerson(dir, name, body.content ?? "", body.revision);
-        syncEngine.scheduleSync();
         return json(200, doc);
       }
       if (req.method === "DELETE") {
         const body = hasBody ? await payload(req) : {};
         const result = deletePerson(dir, name, body.revision);
-        syncEngine.scheduleSync();
         return json(200, result);
       }
       fail(405, "不支持该操作");
@@ -2788,7 +2605,6 @@ async function handleRequest(req, res) {
       const result = restoreArchiveEntry(dir, entryId);
       const bot = load(dir);
       compose(dir, bot);
-      syncEngine.scheduleSync();
       return json(200, { ...result, bot });
     }
     const memSleep = /^\/bots\/([a-f0-9-]+)\/memory\/sleep\/(status|config|preview|run)$/.exec(
@@ -2857,7 +2673,7 @@ async function handleRequest(req, res) {
             (remote || !targetBot.projectId) ? "yotile-bot-project-" + botId : data.projectId,
         };
         const access = authorizeTurn({ ...receiver, projectId: receiver.projectId ?? null });
-        if (storage && data.projectId == null) verifyNativeTurnThread(targetBot, receiver);
+        if (data.projectId == null) verifyNativeTurnThread(targetBot, receiver);
         if (data.remember !== undefined) fail(403, "请使用带明确归属、确认和版本的记忆写入接口");
         if (typeof data.messageId === "string" && data.messageId.length > 256) fail(400, "无效 messageId");
         const context = await prepareContext(data, receiver, data.query, undefined, crossHost, previousContext);
@@ -2897,7 +2713,6 @@ async function handleRequest(req, res) {
       delete botCredentials[match[1]];
       saveLocal({ ...currentLocal(), bots, botCredentials });
       roomStore.removeBotFromRooms(match[1]);
-      syncEngine.scheduleSync();
       res.writeHead(204);
       return res.end();
     }
@@ -3161,6 +2976,11 @@ async function runStorageRequest(req, options, setup, host) {
       if (edit) await localEdits.run(edit, handle);
       else await handle();
     } finally { if (edit) edit.active = false; }
+    if (edit && response.status === 409 && edit.value.contextV1 !== edit.before.contextV1) {
+      const { contextV1 } = edit.value;
+      storage.repo.updateRuntime("context_deliveries", contextLedgerKey, "daemon:context", () => contextV1);
+      persistLocal({ ...local, contextV1 });
+    }
     if (hostRecord && response.status === 409 && hostRecord.state.contextV1 !== hostRecord.existing.contextV1) {
       const contextV1 = hostRecord.state.contextV1;
       hostRecord.state = { ...hostRecord.existing, contextV1 };
@@ -3264,7 +3084,7 @@ function registerAgentKey(device, req, registration) {
   if (JSON.stringify(existing) !== JSON.stringify(entry)) saveLocal({ ...currentLocal(), devices: { ...currentLocal().devices, [id]: entry } });
 }
 
-const hub = storage?.mode === "hub" ? new hubProtocol.HubServer({ repo: storage.repo, hosts: process.env.YOTILE_BOTS_HUB_HOSTS, hubDeviceId,
+const hub = storage.mode === "hub" ? new hubProtocol.HubServer({ repo: storage.repo, hosts: process.env.YOTILE_BOTS_HUB_HOSTS, hubDeviceId,
   backupStatus() {
     const { backups, snapshot, lastSnapshotError, counts } = storage.managementStatus();
     return { backups, snapshot, lastSnapshotError, activeDeviceCount: counts.active_hub_devices };
@@ -3366,25 +3186,23 @@ const hub = storage?.mode === "hub" ? new hubProtocol.HubServer({ repo: storage.
   },
 }) : null;
 if (hub) storage.onChange(() => hub.notify());
-if (storage) {
-  await storage.start({ verifyThreadFocus: verifyAgentThreadFocus });
-  if (storage.replica) {
-    const { blockedSchedules, scheduleScanErrors } = await storageScheduleStatus();
-    if (blockedSchedules.length || scheduleScanErrors?.length) {
-      const affected = blockedSchedules.map(({ kind, id }) => kind + "/" + id).concat(scheduleScanErrors ?? []);
-      const warning = "REPLICA_SCHEDULES_BLOCKED: " + affected.join(", ") + ". " +
-        "Reassign schedules to the Hub or set YOTILE_BOTS_CONFIRM_REPLICA_SCHEDULE_PAUSE=1 to acknowledge the pause.";
-      if (process.env.YOTILE_BOTS_CONFIRM_REPLICA_SCHEDULE_PAUSE !== "1") {
-        await routines.close();
-        pipelineService?.close();
-        diskCheck?.close();
-        cleanup?.close();
-        sleepScheduler.close();
-        syncEngine.close();
-        throw new Error(warning);
-      }
-      console.warn("[storage]", warning);
+await storage.start({ verifyThreadFocus: verifyAgentThreadFocus });
+if (storage.replica) {
+  const { blockedSchedules, scheduleScanErrors } = await storageScheduleStatus();
+  if (blockedSchedules.length || scheduleScanErrors?.length) {
+    const affected = blockedSchedules.map(({ kind, id }) => kind + "/" + id).concat(scheduleScanErrors ?? []);
+    const warning = "REPLICA_SCHEDULES_BLOCKED: " + affected.join(", ") + ". " +
+      "Reassign schedules to the Hub or set YOTILE_BOTS_CONFIRM_REPLICA_SCHEDULE_PAUSE=1 to acknowledge the pause.";
+    if (process.env.YOTILE_BOTS_CONFIRM_REPLICA_SCHEDULE_PAUSE !== "1") {
+      await routines.close();
+      pipelineService?.close();
+      diskCheck?.close();
+      cleanup?.close();
+      sleepScheduler.close();
+      syncEngine.close();
+      throw new Error(warning);
     }
+    console.warn("[storage]", warning);
   }
 }
 kernel?.recover({ managed: (run) => {
@@ -3403,7 +3221,7 @@ const terminationTimer = kernel && setInterval(() => {
   catch { console.warn("[kernel] 无法核查已冻结的 T3 运行"); }
 }, 1000).unref();
 const deliveryTimer = deliveryQueue && setInterval(pollDeliveries, 1000).unref();
-const server = http.createServer(storage ? sqliteHttp : handleRequest);
+const server = http.createServer(sqliteHttp);
 
 server.listen(port, "127.0.0.1", () =>
   console.log("Yotile Bots http://127.0.0.1:" + server.address().port),
@@ -3422,7 +3240,6 @@ for (const signal of ["SIGINT", "SIGTERM"])
     for (const stream of activeRoomStreams) stream.end();
     void roomOrchestrator?.close();
     syncEngine.close();
-    watcher?.close();
     server.close();
     server.closeIdleConnections();
   });

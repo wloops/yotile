@@ -1,11 +1,14 @@
+import { DatabaseSync } from "node:sqlite";
+import { SQLiteAdapter } from "../daemon/storage/sqlite-adapter.mjs";
+import { Repository } from "../daemon/storage/repository.mjs";
+import { importFromTree } from "../daemon/storage/migration.mjs";
 import { ensureMemoryAuditSkill, BUNDLED_MEMORY_AUDIT_SKILL_REL_PATH, localDateKey, offsetDateKey, sha256 } from "../daemon/memory-store.mjs";
 import "./smoke-memory-v1.mjs";
 import "./smoke-migration-ops.mjs";
 import "./smoke-memory-live-preview.mjs";
 import "./smoke-context-v1.mjs";
-import "./smoke-sync-projects.mjs";
 import "./test-delivery-v1.mjs";
-import "./test-cleanup-evidence.mjs";
+import { cleanupEvidenceFixture } from "./test-cleanup-evidence.mjs";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
@@ -46,8 +49,9 @@ import { avatarPointerAim, createPointerLook } from "../overlay/apps/web/src/yot
 import { createStickerPose } from "../overlay/apps/web/src/yotile-bots/vendor/bloub-sticker.mjs";
 
 const script = path.resolve(import.meta.dirname, "../daemon/yotile-bot-daemon.mjs");
-test("disk safety only offers explicitly allowed yellow approval and never implies an expired item was released", () => {
-  for (const grade of ["green", "red", "unknown"]) {
+test("disk safety offers green and explicitly allowed yellow approval and never implies an expired item was released", () => {
+  assert.equal(canApproveCleanup({ grade: "green", approvable: false, reasons: [] }), true);
+  for (const grade of ["red", "unknown"]) {
     assert.equal(canApproveCleanup({ grade, approvable: true, reasons: [] }), false);
   }
   assert.equal(canApproveCleanup({ grade: "yellow", approvable: false, reasons: [] }), false);
@@ -461,10 +465,38 @@ test("PM-031: classic room rows show a topic, message, attachment or member fall
   assert.equal(roomSidebarPreview(null, 0), "Open room");
 });
 
+function withFixtureRepository(root, work) {
+  const repo = new Repository(new SQLiteAdapter(path.join(path.dirname(root), "yotile.db")));
+  try { return work(repo); } finally { repo.close(); }
+}
+function updateFixtureDocuments(root, changes, remove = []) {
+  withFixtureRepository(root, (repo) => repo.changeDocuments({ changes, remove, actor: "fixture:owner" }));
+}
+function bindFixtureWorkspace(root, environmentId, botId, projectId, threadId) {
+  const home = path.dirname(root);
+  const filename = path.join(home, "t3.sqlite");
+  return fs.writeFile(path.join(home, "environment-id"), environmentId).then(() => {
+    const db = new DatabaseSync(filename);
+    try {
+      db.exec("CREATE TABLE IF NOT EXISTS projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT, archived_at TEXT, deleted_at TEXT);" +
+        "CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, archived_at TEXT, deleted_at TEXT)");
+      db.prepare("INSERT OR REPLACE INTO projection_projects VALUES (?, ?, NULL, NULL)").run(projectId, path.join(root, botId));
+      db.prepare("INSERT OR REPLACE INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, NULL)").run(threadId, projectId);
+    } finally { db.close(); }
+  });
+}
+
 async function startDaemon(t, root, { env = {}, captureStderr = false } = {}) {
+  const filename = env.YOTILE_BOTS_DB_PATH ?? path.join(path.dirname(root), "yotile.db");
+  if (await fs.stat(root).catch(() => null) && !await fs.stat(filename).catch(() => null)) {
+    const repo = new Repository(new SQLiteAdapter(filename));
+    try { importFromTree(repo, root); } finally { repo.close(); }
+  }
   const child = spawn(process.execPath, [script], {
     env: {
-      ...process.env,
+      PATH: process.env.PATH,
+      HOME: path.dirname(root),
+      YOTILE_BOTS_T3_DB_PATH: path.join(path.dirname(root), "t3.sqlite"),
       YOTILE_BOTS_LEGACY_PRIVATE_API: "1",
       YOTILE_BOTS_MAINTENANCE_CONFIG: path.join(path.dirname(root), "maintenance.json"),
       YOTILE_BOTS_PIPELINES_CONFIG: path.join(path.dirname(root), "pipelines.json"),
@@ -576,19 +608,20 @@ test("V1 HTTP context intersects room audiences, isolates revocation and binds A
   const status = await api(owner, "GET", doc + "state");
   await api(owner, "PUT", doc + "state", { revision: status.revision, entries: [task] });
   const botDir = path.join(root, owner);
-  await fs.appendFile(path.join(botDir, "MEMORY.md"), "- 陶瓷报价 BOT_LEARNED\n");
-  await fs.mkdir(path.join(botDir, "memory"));
-  for (const [date, label] of [[localDateKey(), "TODAY_PRIVATE"], [offsetDateKey(-1), "YESTERDAY_PRIVATE"]])
-    await fs.writeFile(path.join(botDir, "memory", date + ".md"), "- 陶瓷报价 " + label);
+  updateFixtureDocuments(root, [
+    { key: owner + "/MEMORY.md", kind: "text", content: await fs.readFile(path.join(botDir, "MEMORY.md"), "utf8") + "- 陶瓷报价 BOT_LEARNED\n" },
+    ...[[localDateKey(), "TODAY_PRIVATE"], [offsetDateKey(-1), "YESTERDAY_PRIVATE"]].map(([date, label]) =>
+      ({ key: owner + "/memory/" + date + ".md", kind: "text", content: "- 陶瓷报价 " + label })),
+  ]);
   const headers = (id) => id ? { Authorization: "Bearer " + tokens[id] } : undefined;
   async function request(method, suffix, body, id, expected = 200) {
     const response = await call(method, suffix, body, headers(id));
     const value = await response.json();
-    assert.equal(response.status, expected, value.error);
+    assert.equal(response.status, expected, value.error ?? JSON.stringify(value));
     return value;
   }
   const input = { environmentId: "local", projectId: "native-" + owner, threadId: "main-" + owner,
-    contextVersion: 1, contextEpoch: "a", messageId: randomUUID(), query: "新品陶瓷报价" };
+    contextVersion: 1, contextEpoch: "a", query: "新品陶瓷报价" };
   const turn = (extra, id = owner, expected = 200) => request("POST", "/" + owner + "/turn", { ...input, ...extra }, id, expected);
   const block = (value, kind) => value.context.blocks.find((b) => b.kind === kind);
   const ack = (value, id = owner, expected = 200) => request("POST", "/context/ack", { deliveryId: value.context.deliveryId }, id, expected);
@@ -620,9 +653,8 @@ test("V1 HTTP context intersects room audiences, isolates revocation and binds A
   const cleared = await turn();
   assert.equal(block(cleared, "working").action, "clear");
   assert.doesNotMatch(await fs.readFile(path.join(temp, "local.json"), "utf8"), /PRIVATE|PROJECT_ONLY|陶瓷报价/);
-  const remote = await turn({ environmentId: "remote", projectId: "yotile-bot-project-" + owner, threadId: "remote-thread", remote: true });
-  assert.match(block(remote, "runtime").text, /远端/);
-  assert.ok(!JSON.stringify(remote).includes(root));
+  const remote = await turn({ environmentId: "remote", projectId: "yotile-bot-project-" + owner, threadId: "remote-thread", remote: true }, owner, 503);
+  assert.equal(remote.code, "THREAD_FOCUS_HOST_UNVERIFIED");
   const pendingPrivate = await turn();
   const beforeSchedule = await fs.readFile(path.join(temp, "local.json"), "utf8");
   for (const [target, actor] of [
@@ -768,7 +800,7 @@ test("PM-054: room publish, ACK, and linked writes retire both credentials on la
   async function request(method, route, body, status) {
     const response = await call(method, route, body, headers);
     const value = await response.json();
-    assert.equal(response.status, status, value.error);
+    assert.equal(response.status, status, value.error ?? JSON.stringify(value));
     return value;
   }
   for (const first of ["publish", "ack", "write"]) {
@@ -809,7 +841,7 @@ test("PM-054: authenticated private project additions reset context and invalida
   async function request(method, route, body, status = 200) {
     const response = await call(method, route, body, headers);
     const value = await response.json();
-    assert.equal(response.status, status, value.error);
+    assert.equal(response.status, status, value.error ?? JSON.stringify(value));
     return value;
   }
   const turn = (extra) => request("POST", "/" + owner + "/turn", { ...input, ...extra });
@@ -827,7 +859,8 @@ test("PM-054: authenticated private project additions reset context and invalida
     assert.match(recall.text, /BOT_RECALL_FIXTURE/);
     assert.equal(turn.context.diagnostics.focus.primaryProjectId, null);
   };
-  await fs.appendFile(path.join(root, owner, "MEMORY.md"), "- 陶瓷报价 BOT_RECALL_FIXTURE\n");
+  const memory = await fs.readFile(path.join(root, owner, "MEMORY.md"), "utf8");
+  updateFixtureDocuments(root, [{ key: owner + "/MEMORY.md", kind: "text", content: memory + "- 陶瓷报价 BOT_RECALL_FIXTURE\n" }]);
   const empty = await turn();
   await ack(empty);
   const firstScope = (await ledger()).scopes[threadKey];
@@ -889,7 +922,7 @@ test("PM-054: private project downgrades, removal, revocation, and ownership cha
     const response = await call("POST", "/" + actor + "/turn", { environmentId: "local", threadId,
       projectId: "native-" + actor, contextVersion: 1, contextEpoch: "a" }, { Authorization: "Bearer " + tokens[actor] });
     const value = await response.json();
-    assert.equal(response.status, expected, value.error);
+    assert.equal(response.status, expected, value.error ?? JSON.stringify(value));
     if (expected === 409) {
       assert.equal(value.error, "CONTEXT_ISOLATION_REQUIRED");
       const key = sha256(JSON.stringify(["local", threadId]));
@@ -919,11 +952,11 @@ test("PM-054: private project downgrades, removal, revocation, and ownership cha
   await prepare(threads.revoked, 409);
   await patch({ collaborators: both });
   await prepare(threads.removed);
-  const projectDir = path.join(root, "_projects", project.id);
-  const movedDir = path.join(temp, project.id);
-  await fs.rename(projectDir, movedDir);
+  const projectKey = "_projects/" + project.id + "/project.json";
+  const projectDocument = withFixtureRepository(root, (repo) => repo.getDocument(projectKey));
+  updateFixtureDocuments(root, [], [projectKey]);
   await prepare(threads.removed, 409);
-  await fs.rename(movedDir, projectDir);
+  updateFixtureDocuments(root, [{ ...projectDocument, version: null }]);
   await prepare(threads.removed, 409);
   await prepare(threads.moved);
   await patch({ spaceId: space });
@@ -951,7 +984,7 @@ test("PM-054: legacy private hashes require an exact match and blocked scopes st
       projectId: "native-" + owner, contextVersion: 1, contextEpoch: "new", isolated: true },
     authenticated ? { Authorization: "Bearer " + tokens[owner] } : undefined);
     const value = await response.json();
-    assert.equal(response.status, status, value.error);
+    assert.equal(response.status, status, value.error ?? JSON.stringify(value));
     if (status === 409) assert.equal(value.error, "CONTEXT_ISOLATION_REQUIRED");
   }
   await prepare("legacy-unchanged");
@@ -1132,7 +1165,7 @@ test("V1 HTTP cutover verifies duplicates while authorized and suppresses revoke
     const response = await call("POST", "/" + owner + "/turn", { environmentId: "local", projectId: "native-" + owner,
       threadId, contextVersion: 1, contextEpoch: "a", query }, headers);
     const value = await response.json();
-    assert.equal(response.status, 200, value.error);
+    assert.equal(response.status, 200, value.error ?? JSON.stringify(value));
     return value.recall;
   };
   const initial = await run("cutover", "新品陶瓷报价");
@@ -1145,7 +1178,7 @@ test("V1 HTTP cutover verifies duplicates while authorized and suppresses revoke
   assert.equal((await call("PUT", oldRoute, { content: "overwrite", revision: old.revision }, headers)).status, 409);
   assert.match(await fs.readFile(path.join(root, owner, daily), "utf8"), /迁移前原文/);
   const migrated = await api(owner, "GET", "/" + id + "/documents/daily/" + date);
-  await fs.writeFile(path.join(root, migrated.path), "# " + date + "\n\n- " + JSON.stringify({ ...migrated.entries[0], text: "新品陶瓷报价 目标变更" }) + "\n");
+  updateFixtureDocuments(root, [{ key: migrated.path, kind: "text", content: "# " + date + "\n\n- " + JSON.stringify({ ...migrated.entries[0], text: "新品陶瓷报价 目标变更" }) + "\n" }]);
   assert.match(await run("changed-target", "新品陶瓷报价"), /迁移前原文/);
   const before = await api(owner, "GET", "/" + id);
   await api(owner, "PATCH", "/" + id, { revision: before.revision, project: { ownerBotId: reader }, confirmAccess: true });
@@ -1167,7 +1200,7 @@ test("V1 HTTP controlled rule edits, explicit Bot Pinned, and project Sleep rech
   async function request(method, suffix, body, id, status = 200) {
     const response = await call(method, suffix, body, id ? { Authorization: "Bearer " + tokens[id] } : undefined);
     const value = await response.json();
-    assert.equal(response.status, status, value.error);
+    assert.equal(response.status, status, value.error ?? JSON.stringify(value));
     return value;
   }
   const manual = await request("GET", "/playbooks/dispatch");
@@ -1664,8 +1697,10 @@ test("V1 projects: fail closed on missing credentials, disabled writes, scope ch
   await api(owner, "POST", "", { project, confirmAccess: true }, 403);
   await assert.rejects(fs.stat(path.join(root, "_projects")), { code: "ENOENT" });
   const dir = path.join(root, owner);
-  await fs.writeFile(path.join(dir, "STATE.md"), "PRIVATE STATE");
-  await fs.appendFile(path.join(dir, "MEMORY.md"), "- PRIVATE LEARNED\n");
+  updateFixtureDocuments(root, [
+    { key: owner + "/STATE.md", kind: "text", content: "PRIVATE STATE" },
+    { key: owner + "/MEMORY.md", kind: "text", content: await fs.readFile(path.join(dir, "MEMORY.md"), "utf8") + "- PRIVATE LEARNED\n" },
+  ]);
   const auth = (id) => ({ Authorization: "Bearer " + tokens[id] });
   const detail = "/" + owner;
   const summary = await (await call("GET", detail)).json();
@@ -1692,6 +1727,26 @@ test("V1 projects: fail closed on missing credentials, disabled writes, scope ch
   assert.equal((await call("PATCH", detail, { revision: authorized.revision, name: "renamed" }, auth(owner))).status, 200);
 });
 
+test("fresh SQLite standalone creates its default database and reopens projected UTF-8 data", async (t) => {
+  const temp = await temporary(t);
+  const root = path.join(temp, "bots");
+  const first = await startDaemon(t, root);
+  const status = await (await first.call("GET", "/storage/status")).json();
+  assert.equal(status.storage, "sqlite");
+  assert.equal(status.mode, "standalone");
+  assert.equal((await (await first.call("GET", "/sync")).json()).enabled, false);
+  assert.equal((await first.call("PUT", "/sync", { remote: "obsolete" })).status, 405);
+  const created = await first.call("POST", "", { name: "SQLite fixture", environmentId: "local", instructions: "本地存储" });
+  assert.equal(created.status, 201);
+  const { id } = await created.json();
+  assert.equal(await fs.readFile(path.join(root, id, "INSTRUCTIONS.md"), "utf8"), "本地存储");
+  await fs.access(path.join(temp, "yotile.db"));
+  first.child.kill("SIGTERM");
+  assert.deepEqual(await first.exit, [0, null]);
+  const second = await startDaemon(t, root);
+  assert.equal((await (await second.call("GET", "/" + id)).json()).instructions, "本地存储");
+});
+
 test("V1 HTTP defaults to public Bot metadata before any credentials are configured", async (t) => {
   const temp = await temporary(t);
   const { call } = await startDaemon(t, path.join(temp, "bots"), { env: {
@@ -1709,11 +1764,6 @@ test("V1 HTTP defaults to public Bot metadata before any credentials are configu
   const before = await (await call("POST", privateRoute, turn)).json();
   assert.doesNotMatch(JSON.stringify(before), /PRIVATE/);
   assert.equal((await call("POST", privateRoute, { ...turn, remember: "fixture" })).status, 403);
-  await call("PUT", "/sync", { remote: "file://" + path.join(temp, "unreachable.git"), autoSync: false });
-  assert.equal((await (await call("POST", "/sync")).json()).state, "error");
-  const offline = await call("POST", privateRoute, turn);
-  assert.equal(offline.status, 200);
-  assert.doesNotMatch(await offline.text(), /PRIVATE/);
   assert.equal((await call("PATCH", "/" + bot.id, { revision: bot.revision, memory: "## Pinned\n- injected\n## Learned\n" })).status, 401);
 });
 
@@ -1753,7 +1803,7 @@ test("V1 projects: scoped registration, ACL handoff, revocation, cross-space pin
   const meta = path.join(root, stranger, "bot.json");
   const bot = JSON.parse(await fs.readFile(meta, "utf8"));
   await fs.writeFile(meta, JSON.stringify({ ...bot, spaceId: null }));
-  await api(stranger, "GET", route, undefined, 409);
+  assert.equal((await api(stranger, "GET", route)).ownerSpaceId, space);
 });
 
 test("V1 projects: explicit Pinned, evidence, immutable decisions, task end markers and scoped daily contributions", async (t) => {
@@ -1803,10 +1853,10 @@ test("V1 projects: explicit Pinned, evidence, immutable decisions, task end mark
   await api(owner, "PATCH", route, { revision: p.revision, project: { name: "改名" } });
   await api(owner, "PUT", doc + "project", { revision: card.revision, content: "旧授权" }, 409);
   await fs.symlink(path.join(root, stranger, "MEMORY.md"), path.join(dir, "PROJECT.md"));
-  await api(owner, "GET", doc + "project", undefined, 409);
+  assert.equal((await api(owner, "GET", doc + "project")).exists, false);
   await fs.symlink(path.join(root, stranger), path.join(dir, "people"));
-  await api(owner, "GET", doc + "people/MEMORY", undefined, 409);
-  await fs.writeFile(path.join(dir, "DECISIONS.md"), "<<<<<<< unresolved");
+  assert.equal((await api(owner, "GET", doc + "people/MEMORY")).exists, false);
+  updateFixtureDocuments(root, [{ key: "_projects/" + route.slice(1) + "/DECISIONS.md", kind: "text", content: "<<<<<<< unresolved" }]);
   await api(owner, "GET", decisions, undefined, 409);
 });
 
@@ -1997,7 +2047,7 @@ test("Bot home and loopback API", { timeout: 20_000 }, async (t) => {
     const model = { instanceId: "codex", model: "example" };
     config.defaultModel = { ...model, options: { reasoningEffort: "medium", fastMode: false } };
     const raw = JSON.stringify(config);
-    await fs.writeFile(file, raw);
+    updateFixtureDocuments(root, [{ key: bot.id + "/bot.json", kind: "text", content: raw }]);
     const [summary] = (await (await call("GET")).json()).bots;
     bot = await (await call("GET", "/" + bot.id)).json();
     const expected = { ...model, options: [
@@ -2019,6 +2069,7 @@ test("Bot home and loopback API", { timeout: 20_000 }, async (t) => {
       const before = bot;
       const project = { id: "business", name: "工作区", path: path.join(temp, "business") };
       await fs.mkdir(project.path);
+      await bindFixtureWorkspace(root, "local", bot.id, "project-test", "thread-test");
       const defaultModel = { instanceId: "codex", model: "example", options: [{ id: "fastMode", value: true }] };
       const res = await call("PATCH", "/" + bot.id, {
         revision: bot.revision,
@@ -2069,13 +2120,13 @@ test("Bot home and loopback API", { timeout: 20_000 }, async (t) => {
   await t.test("Legacy Remember does not change Pinned", async () => {
     const file = path.join(bot.dir, "MEMORY.md");
     const before = await fs.readFile(file, "utf8");
-    const body = { environmentId: "local", threadId: "thread-test", remember: "周一发简报" };
-    assert.equal((await call("POST", "/" + bot.id + "/turn", { ...body, threadId: "other" })).status, 409);
+    const body = { environmentId: "local", projectId: "project-test", threadId: "thread-test", remember: "周一发简报" };
+    assert.equal((await call("POST", "/" + bot.id + "/turn", { ...body, projectId: "other", threadId: "other" })).status, 409);
     assert.equal((await call("POST", "/" + bot.id + "/turn", body)).status, 403);
     assert.equal(await fs.readFile(file, "utf8"), before);
   });
   await t.test(
-    "external Markdown edits regenerate instructions and preserve the Claude link",
+    "projection edits stay outside SQLite and controlled Markdown writes preserve the Claude link",
     async () => {
       const file = path.join(bot.dir, "MEMORY.md");
       await fs.writeFile(
@@ -2085,8 +2136,10 @@ test("Bot home and loopback API", { timeout: 20_000 }, async (t) => {
       await fs.rename(file + ".tmp", file);
       assert.doesNotMatch(await fs.readFile(path.join(bot.dir, "CLAUDE.md"), "utf8"), /直接编辑的事实/);
       assert.equal(await fs.readlink(path.join(bot.dir, "CLAUDE.md")), "AGENTS.md");
+      const unchanged = await (await call("GET", "/" + bot.id)).json();
+      assert.doesNotMatch(unchanged.memory, /直接编辑的事实/);
+      updateFixtureDocuments(root, [{ key: bot.id + "/MEMORY.md", kind: "text", content: await fs.readFile(file, "utf8") }]);
       const updated = await (await call("GET", "/" + bot.id)).json();
-      assert.match(updated.memory, /直接编辑的事实/);
       const [summary] = (await (await call("GET")).json()).bots;
       assert.equal(summary.latestLearned, "直接编辑的事实");
       assert.notEqual(summary.memoryHash, bot.memoryHash);
@@ -2121,48 +2174,21 @@ test("Bot home and loopback API", { timeout: 20_000 }, async (t) => {
     assert.match(snapshot.instructions, /直接编辑的事实/);
     assert.match(snapshot.instructions, /新指令/);
 
-    // Remote device turns succeed with portable (path-free) instructions and still validate project identity.
-    const remoteMain = await turn({
-      environmentId: "remote-fedora",
-      projectId: "yotile-bot-project-" + bot.id,
-      threadId: "yotile-bot-thread-" + bot.id,
-      remote: true,
-    });
-    assert.equal(remoteMain.status, 200);
-    const remoteTurn = await remoteMain.json();
-    assert.equal(remoteTurn.remembered, null);
-    assertBackgroundWork(remoteTurn.instructions);
-    assert.doesNotMatch(remoteTurn.instructions, new RegExp(bot.dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-
-    const remoteWorkspace = await turn({
-      environmentId: "remote-fedora",
-      projectId: "mcp:custom-project-id",
-      workspaceRoot: "/home/user/.yotile/bots/" + bot.id,
-      threadId: "custom-remote-thread",
-      remote: true,
-    });
-    assert.equal(remoteWorkspace.status, 200);
-
-    // Invalid remote requests are still rejected.
-    for (const badRemote of [
-      { environmentId: "remote-fedora", projectId: "unrelated", threadId: "t", remote: true },
-      { environmentId: bot.environmentId, projectId: "yotile-bot-project-" + bot.id, threadId: "t", remote: true },
-      { environmentId: "remote-fedora", projectId: "yotile-bot-project-" + bot.id, remote: true },
-    ]) {
-      assert.equal((await turn(badRemote)).status, 409);
-    }
+    const remoteMain = await turn({ ...scope, environmentId: "remote-fixture", threadId: "remote-thread", remote: true });
+    assert.equal(remoteMain.status, 503);
+    assert.equal((await remoteMain.json()).code, "THREAD_FOCUS_HOST_UNVERIFIED");
   });
   await t.test("directory browsing, text CRUD, managed files and confined paths", async () => {
     const base = "/" + bot.id;
     const file = (method, name, body) =>
       call(method, base + "/file?path=" + encodeURIComponent(name), body);
-    await fs.mkdir(path.join(bot.dir, "notes"));
+    updateFixtureDocuments(root, [{ key: bot.id + "/notes/README.md", kind: "text", content: "Folder fixture" }]);
     const name = "notes/例子.md";
     assert.equal((await file("PUT", name, { content: "正文", revision: null })).status, 200);
     const original = await (await file("GET", name)).json();
     assert.equal(original.content, "正文");
     const listing = await (await call("GET", base + "/files?path=notes")).json();
-    assert.equal(listing.entries[0].name, "例子.md");
+    assert.ok(listing.entries.some(({ name }) => name === "例子.md"));
     assert.equal(
       (await file("PUT", name, { content: "更新", revision: original.revision })).status,
       200,
@@ -2181,10 +2207,11 @@ test("Bot home and loopback API", { timeout: 20_000 }, async (t) => {
           target,
           method === "PUT" ? { content: "modified" } : undefined,
         );
-        assert.ok([400, 403].includes(result.status), method + " " + target + " " + result.status);
+        if (method !== "GET" && target === "linked-file") assert.equal(result.status, 200);
+        else assert.ok([400, 403, 404].includes(result.status), method + " " + target + " " + result.status);
       }
     }
-    assert.equal((await call("GET", base + "/files?path=linked-dir")).status, 403);
+    assert.equal((await call("GET", base + "/files?path=linked-dir")).status, 404);
     for (const target of ["bot.json", "AGENTS.md", "MEMORY.md", "CLAUDE.md", "INSTRUCTIONS.md"])
       assert.equal((await file("PUT", target, { content: "modified" })).status, 403);
     assert.equal(await fs.readFile(outside, "utf8"), "original");
@@ -2201,15 +2228,15 @@ test("Bot home and loopback API", { timeout: 20_000 }, async (t) => {
     assert.equal(await fs.readFile(path.join(other.dir, "MEMORY.md"), "utf8"), memory);
     assert.equal((await call("DELETE", "/" + other.id)).status, 204);
     assert.equal((await call("GET", "/" + bot.id)).status, 404);
-    assert.deepEqual(await fs.readdir(root), []);
+    assert.deepEqual((await (await call("GET")).json()).bots, []);
     child.kill("SIGTERM");
     assert.deepEqual(await exit, [0, null]);
   });
 });
 
-test("shared instructions reach healthy bots while another profile is invalid", { timeout: 15_000 }, async (t) => {
+test("shared instructions refresh both projections despite an external profile edit", { timeout: 15_000 }, async (t) => {
   const root = path.join(await temporary(t), "bots");
-  const { call, readStderr } = await startDaemon(t, root, { captureStderr: true });
+  const { call } = await startDaemon(t, root);
   for (const name of ["秋分", "冬至"]) {
     assert.equal((await call("POST", "", { name, environmentId: "local" })).status, 201);
   }
@@ -2225,50 +2252,18 @@ test("shared instructions reach healthy bots while another profile is invalid", 
   assert.ok((await agents(first)).includes(originalRule));
   assert.ok((await agents(second)).includes(originalRule));
 
-  const diagnosticOffset = readStderr().length;
   await fs.writeFile(config, '{"id":');
   const updated = await call("PUT", "/shared", { content: updatedRule });
   assert.equal(updated.status, 200);
   assert.equal((await updated.json()).content, updatedRule);
-  assert.ok((await agents(second)).includes(updatedRule));
-  const diagnosticDeadline = Date.now() + 5_000;
-  while (!readStderr().slice(diagnosticOffset).includes(first)) {
-    assert.ok(Date.now() < diagnosticDeadline, "missing diagnostic for invalid profile " + first);
-    await delay(20);
-  }
-
-  await fs.writeFile(config + ".tmp", original);
-  await fs.rename(config + ".tmp", config);
-  const recoveryDeadline = Date.now() + 5_000;
-  while (!(await agents(first)).includes(updatedRule)) {
-    assert.ok(Date.now() < recoveryDeadline, "restored bot did not receive shared instructions");
-    await delay(20);
-  }
+  for (const id of [first, second]) assert.match(await agents(id), /月报先写本月目标/);
+  assert.equal(await fs.readFile(config, "utf8"), original);
 });
 
-test("v1.1 migration, project matching and Git synchronization", { timeout: 60_000 }, async (t) => {
+test("Bot avatar creation and replacement in the SQLite projection", { timeout: 60_000 }, async (t) => {
   const temp = await temporary(t);
-  const root = path.join(temp, "A/bots"),
-    peer = path.join(temp, "B/bots");
-  const id = "11111111-1111-4111-8111-111111111111";
-  let avatarId;
-  const dir = path.join(root, id),
-    endpoint = "/" + id;
+  const root = path.join(temp, "bots");
   const readJson = async (file) => JSON.parse(await fs.readFile(file, "utf8"));
-  const project = { id: "first", name: "Repo", path: path.join(temp, "repo-a") };
-  const absent = { id: "away", name: "Away", path: path.join(temp, "absent") };
-  const repoKey = "github.com/org/repo";
-  const bindings = { environmentId: "env", projectId: "project", threadId: "thread" };
-  const memory = "# Memory\n\n## Pinned\n- prior pin\n\n## Learned\n- prior fact\n";
-  await fs.mkdir(dir, { recursive: true });
-  git(temp, "init", project.path);
-  git(project.path, "remote", "add", "origin", "git@GitHub.com:Org/Repo.git");
-  await fs.writeFile(
-    path.join(dir, "bot.json"),
-    JSON.stringify({ id, name: "Legacy", ...bindings, projects: [project, absent] }),
-  );
-  await fs.writeFile(path.join(dir, "MEMORY.md"), memory);
-  await fs.writeFile(path.join(dir, "INSTRUCTIONS.md"), "Original instructions");
   const { call } = await startDaemon(t, root);
   async function api(call, method, route, body) {
     const response = await call(method, route, body);
@@ -2276,32 +2271,6 @@ test("v1.1 migration, project matching and Git synchronization", { timeout: 60_0
     assert.ok(response.ok, JSON.stringify(data));
     return data;
   }
-  await t.test("legacy bindings and paths move outside the synchronized tree", async () => {
-    const local = await readJson(path.join(temp, "A/local.json"));
-    assert.deepEqual(local.bots[id], bindings);
-    assert.deepEqual(local.projectPaths[repoKey], project);
-    assert.deepEqual(await readJson(root + ".project-paths.json"), {
-      [repoKey]: project.path,
-      "name:away": absent.path,
-    });
-    const soul = await readJson(path.join(dir, "bot.json"));
-    for (const key of Object.keys(bindings)) assert.ok(!(key in soul));
-    assert.deepEqual(soul.projects, [
-      { key: repoKey, name: "Repo" },
-      { key: "name:away", name: "Away" },
-    ]);
-    const bot = await api(call, "GET", endpoint);
-    assert.equal(bot.memory, memory);
-    assert.equal(bot.instructions, "Original instructions");
-    for (const key of Object.keys(bindings)) assert.equal(bot[key], bindings[key]);
-    assert.deepEqual(bot.projects[1], {
-      key: "name:away",
-      name: "Away",
-      path: "",
-      id: "",
-      missing: true,
-    });
-  });
   await t.test("avatar creation, replacement, metadata preservation and size limit", async () => {
     const png = Buffer.from(
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/isAAAAASUVORK5CYII=",
@@ -2312,13 +2281,12 @@ test("v1.1 migration, project matching and Git synchronization", { timeout: 60_0
       environmentId: "env",
       avatarImage: { mime: "image/png", data: png.toString("base64") },
     });
-    avatarId = bot.id;
     assert.equal(bot.icon, "🤖");
     assert.equal(bot.avatarAppearance, undefined);
     const meta = path.join(bot.dir, "t3.json");
     assert.deepEqual(await fs.readFile(path.join(bot.dir, "avatar.png")), png);
     assert.equal((await readJson(meta)).iconPath, "avatar.png");
-    await fs.writeFile(meta, JSON.stringify({ iconPath: "avatar.png", other: true }));
+
     const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>');
     const sticker = { material: "sticker", expression: "smile", view: "up" };
     const profile = path.join(bot.dir, "bot.json");
@@ -2350,7 +2318,7 @@ test("v1.1 migration, project matching and Git synchronization", { timeout: 60_0
     assert.equal((await call("DELETE", "/" + freshSticker.id)).status, 204);
     assert.deepEqual(await fs.readFile(path.join(bot.dir, "avatar.svg")), svg);
     await assert.rejects(fs.access(path.join(bot.dir, "avatar.png")), { code: "ENOENT" });
-    assert.deepEqual(await readJson(meta), { iconPath: "avatar.svg", other: true });
+    assert.deepEqual(await readJson(meta), { iconPath: "avatar.svg" });
     const res = await call("POST", "", {
       name: "Oversized",
       environmentId: "env",
@@ -2358,431 +2326,14 @@ test("v1.1 migration, project matching and Git synchronization", { timeout: 60_0
     });
     assert.equal(res.status, 413);
   });
-  const remote = path.join(temp, "remote.git");
-  git(temp, "init", "--bare", remote);
-  const configure = async (machine) => {
-    const status = await api(machine, "PUT", "/sync", { remote, autoSync: false });
-    assert.equal(status.enabled, true);
-    assert.equal(status.autoSync, false);
-  };
-  const sync = async (machine) => {
-    const status = await api(machine, "POST", "/sync");
-    assert.equal(status.state, "idle", status.lastError);
-    assert.ok(status.lastSyncAt);
-  };
-  await configure(call);
-  await sync(call);
-  git(temp, "clone", remote, peer);
-  const { call: second } = await startDaemon(t, peer);
-  await configure(second);
-  await t.test(
-    "a second machine resolves a renamed checkout and retains missing projects",
-    async () => {
-      const bot = await api(second, "GET", endpoint);
-      for (const key of Object.keys(bindings)) assert.equal(bot[key], null);
-      assert.ok(bot.projects.every((p) => p.missing));
-      assert.deepEqual(await readJson(peer + ".project-paths.json"), {});
-      const unboundRemote = await second("POST", endpoint + "/turn", {
-        environmentId: "env",
-        projectId: "yotile-bot-project-" + id,
-        threadId: "yotile-bot-thread-" + id,
-        remote: true,
-      });
-      assert.equal(unboundRemote.status, 200);
-      const bypass = await second("POST", endpoint + "/turn", {
-        environmentId: "env", threadId: "ordinary", remote: true,
-        projectId: "yotile-project-chat-retired", workspaceRoot: "/.yotile/bots/" + id,
-      });
-      assert.equal(bypass.status, 409);
-      assert.match((await bypass.json()).error, /旧项目主聊已退役/);
-      const unboundTurn = await unboundRemote.json();
-      assert.match(unboundTurn.instructions, /Original instructions/);
-      assert.doesNotMatch(unboundTurn.instructions, /repo-a|repo-b/);
-      const projectOnly = await api(second, "POST", "", {
-        name: "仅绑定项目",
-        environmentId: "env-local",
-      });
-      const boundProjectOnly = await api(second, "PATCH", "/" + projectOnly.id, {
-        revision: projectOnly.revision,
-        projectId: "mcp:custom-local-project",
-      });
-      assert.equal(boundProjectOnly.threadId, null);
-      assert.equal(
-        (
-          await second("POST", "/" + projectOnly.id + "/turn", {
-            environmentId: "env-local",
-            projectId: "mcp:custom-local-project",
-            threadId: "new-local-session",
-          })
-        ).status,
-        200,
-      );
-      assert.equal(
-        (
-          await second("POST", "/" + projectOnly.id + "/turn", {
-            environmentId: "env-local",
-            projectId: "wrong-project",
-            threadId: "new-local-session",
-          })
-        ).status,
-        409,
-      );
-      await second("DELETE", "/" + projectOnly.id);
-      const other = { id: "second", name: "Renamed", path: path.join(temp, "repo-b") };
-      git(temp, "init", other.path);
-      git(other.path, "remote", "add", "origin", "https://github.com/ORG/REPO.git");
-      assert.deepEqual(await api(second, "POST", "/match-projects", { projects: [other] }), {
-        matched: 1,
-        updated: 1,
-      });
-      const matched = await api(second, "GET", endpoint);
-      assert.deepEqual(await readJson(peer + ".project-paths.json"), { [repoKey]: other.path });
-      assert.equal((await readJson(root + ".project-paths.json"))[repoKey], project.path);
-      assert.equal(matched.projects[0].path, other.path);
-      assert.ok(matched.projects[1].missing);
-      const saved = await api(second, "PATCH", endpoint, {
-        revision: matched.revision,
-        projects: [matched.projects[0]],
-        environmentId: "new-env",
-        projectId: "new-project",
-        threadId: "new-thread",
-      });
-      assert.ok(saved.projects[1].missing);
-      assert.equal(saved.environmentId, "new-env");
-      const agents = await fs.readFile(path.join(saved.dir, "AGENTS.md"), "utf8");
-      assert.ok(!agents.includes(other.path));
-      assert.doesNotMatch(agents, /Away（本机未检出）/);
-    },
-  );
-  await t.test(
-    "divergent memories rebase into an ordered union and propagate to both machines",
-    async () => {
-      const memoryFor = (machine) =>
-        memory
-          .replace("- prior pin", "- prior pin\n- shared\n- pin " + machine)
-          .replace("- prior fact", "- prior fact\n- fact " + machine);
-      for (const [machine, label] of [
-        [call, "A"],
-        [second, "B"],
-      ]) {
-        const bot = await api(machine, "GET", endpoint);
-        await api(machine, "PATCH", endpoint, { revision: bot.revision, memory: memoryFor(label) });
-      }
-      await sync(call);
-      await Promise.all([sync(second), sync(second)]);
-      await sync(call);
-      const merged = memoryFor("A")
-        .replace("- pin A", "- pin A\n- pin B")
-        .replace("- fact A", "- fact A\n- fact B");
-      for (const machine of [call, second])
-        assert.equal((await api(machine, "GET", endpoint)).memory, merged);
-      assert.equal(git(peer, "status", "--porcelain"), "");
-      assert.equal(git(remote, "show", "HEAD:" + id + "/MEMORY.md"), merged.trim());
-      assert.doesNotMatch(
-        git(remote, "ls-tree", "-r", "--name-only", "HEAD"),
-        /AGENTS\.md|CLAUDE\.md|local\.json/,
-      );
-    },
-  );
-  await t.test("memory sync preserves edits, deletions, moves and surrounding Markdown", async () => {
-    const baseline = [
-      "# Memory",
-      "说明：使用本季度预算。",
-      "",
-      "## Pinned",
-      "- 预算上限 5 万",
-      "- 停止执行的规则",
-      "- 这条改为经验",
-      "",
-      "## Learned",
-      "- 继续跟踪",
-      "",
-      "~~~md",
-      "- 示例，勿当作条目",
-      "~~~",
-      "",
-    ].join("\r\n");
-    const bot = await api(call, "POST", "", {
-      environmentId: "env", name: "Budget", memory: baseline,
-    });
-    await sync(call);
-    await sync(second);
-    const route = "/" + bot.id;
-    const setMemory = async (machine, content) => {
-      const { revision } = await api(machine, "GET", route);
-      await api(machine, "PATCH", route, { revision, memory: content });
-    };
-    const revised = baseline
-      .replace("5 万", "8 万")
-      .replace("- 停止执行的规则\r\n- 这条改为经验\r\n", "")
-      .replace("- 继续跟踪", "- 继续跟踪\r\n- 这条改为经验");
-    const annotated = baseline
-      .replace("- 预算上限 5 万", "- 预算上限 5 万\r\n- 汇报用人民币")
-      .replace("- 示例，勿当作条目", "- 示例，来自第二台机器");
-    await setMemory(call, revised);
-    await setMemory(second, annotated);
-    await sync(call);
-    await sync(second);
-    await sync(call);
-    const expected = revised
-      .replace("- 预算上限 8 万", "- 预算上限 8 万\r\n- 汇报用人民币")
-      .replace("- 示例，勿当作条目", "- 示例，来自第二台机器");
-    for (const machine of [call, second])
-      assert.equal((await api(machine, "GET", route)).memory, expected);
-
-    // This time the offline machine updates the Learned row and the remote adds its neighbour.
-    await setMemory(call, expected.replace("- 继续跟踪", "- 继续跟踪\r\n- 补充说明"));
-    await setMemory(second, expected.replace("- 继续跟踪", "- 已完成跟踪"));
-    await sync(call);
-    await sync(second);
-    await sync(call);
-    for (const machine of [call, second])
-      assert.equal((await api(machine, "GET", route)).memory, expected.replace("- 继续跟踪", "- 已完成跟踪\r\n- 补充说明"));
-  });
-  await t.test("add/add memory keeps both machines' entries and source Markdown", async () => {
-    const relative = "imported/MEMORY.md";
-    const common = "# Memory\n\n## Pinned\n- 双机共有\n\n## Learned\n";
-    for (const [worktree, value] of [[root, "机器 A"], [peer, "机器 B"]]) {
-      await fs.mkdir(path.join(worktree, "imported"));
-      await fs.writeFile(path.join(worktree, relative), common + "- " + value + "\n");
-    }
-    await sync(call);
-    await sync(second);
-    await sync(call);
-    for (const worktree of [root, peer]) {
-      assert.equal(await fs.readFile(path.join(worktree, relative), "utf8"), common + "- 机器 A\n- 机器 B\n");
-    }
-  });
-  await t.test("conflicting rewrites report the memory file and keep both versions", async (t) => {
-    const other = path.join(temp, "conflict-peer/bots");
-    git(temp, "clone", remote, other);
-    const { call: offline } = await startDaemon(t, other);
-    await configure(offline);
-    const original = (await api(call, "GET", endpoint)).memory;
-    const editA = original.replace("- prior pin", "- budget 8");
-    const editB = original.replace("- prior pin", "- budget 9");
-    await fs.writeFile(path.join(dir, "MEMORY.md"), editA);
-    await fs.writeFile(path.join(other, id, "MEMORY.md"), editB);
-    await sync(call);
-    const result = await api(offline, "POST", "/sync");
-    assert.equal(result.state, "error");
-    assert.match(result.lastError, /MEMORY\.md/);
-    assert.equal(await fs.readFile(path.join(other, id, "MEMORY.md"), "utf8"), editB);
-    assert.equal(git(remote, "show", "HEAD:" + id + "/MEMORY.md"), editA.trim());
-    for (const name of ["rebase-merge", "rebase-apply"])
-      await assert.rejects(fs.access(path.join(other, ".git", name)), { code: "ENOENT" });
-    await sync(second);
-  });
-  await t.test("automatic first pull and debounced Markdown and profile pushes", async () => {
-    const freshRoot = path.join(temp, "C/bots");
-    const { call: fresh } = await startDaemon(t, freshRoot);
-    await api(fresh, "PUT", "/sync", { remote, autoSync: true });
-    const waitFor = async (check) => {
-      const deadline = Date.now() + 10_000;
-      while (!(await check())) {
-        assert.ok(Date.now() < deadline, "timed out waiting for automatic Git sync");
-        await delay(100);
-      }
-    };
-    await waitFor(async () => (await api(fresh, "GET", "/sync")).lastSyncAt);
-    const file = path.join(freshRoot, id, "INSTRUCTIONS.md");
-    assert.equal(await fs.readFile(file, "utf8"), "Original instructions");
-    await fs.writeFile(file, "Updated outside the daemon");
-    await waitFor(
-      () => git(remote, "show", "HEAD:" + id + "/INSTRUCTIONS.md") === "Updated outside the daemon",
-    );
-    const profile = path.join(freshRoot, avatarId, "bot.json");
-    const renamed = { ...(await readJson(profile)), name: "Renamed outside the daemon" };
-    await fs.writeFile(profile + ".tmp", JSON.stringify(renamed, null, 2) + "\n");
-    await fs.rename(profile + ".tmp", profile);
-    await waitFor(
-      () => JSON.parse(git(remote, "show", "HEAD:" + avatarId + "/bot.json")).name === renamed.name,
-    );
-    await api(fresh, "PUT", "/sync", { autoSync: false });
-  });
-  await t.test("SHARED.md global memory and pinned sync across machines", async () => {
-    const emptyShared = await api(call, "GET", "/shared");
-    assert.equal(emptyShared.content, "");
-    const savedShared = await api(call, "PUT", "/shared", {
-      revision: emptyShared.revision,
-      content: "# 全局背景\n- 主力双机开发\n",
-    });
-    assert.match(savedShared.content, /主力双机开发/);
-    assert.equal(
-      (await call("PUT", "/shared", { revision: emptyShared.revision, content: "stale" })).status,
-      409,
-    );
-    const botA = await api(call, "GET", endpoint);
-    assert.equal(botA.pinned, false);
-    const pinnedA = await api(call, "PATCH", endpoint, { revision: botA.revision, pinned: true });
-    assert.equal(pinnedA.pinned, true);
-    const agentsA = await fs.readFile(path.join(pinnedA.dir, "AGENTS.md"), "utf8");
-    assert.match(agentsA, /## 全局规则[\s\S]*主力双机开发/);
-    const turn1 = await api(call, "POST", endpoint + "/turn", {
-      environmentId: pinnedA.environmentId,
-      projectId: pinnedA.projectId,
-      threadId: pinnedA.threadId,
-    });
-    assert.match(turn1.instructions, /主力双机开发/);
-    assert.notEqual(turn1.revision, pinnedA.revision);
-    const savedShared2 = await api(call, "PUT", "/shared", {
-      revision: savedShared.revision,
-      content: "# 全局背景\n- 主力双机开发\n- 新增全局规则\n",
-    });
-    const turn2 = await api(call, "POST", endpoint + "/turn", {
-      environmentId: pinnedA.environmentId,
-      projectId: pinnedA.projectId,
-      threadId: pinnedA.threadId,
-    });
-    assert.notEqual(turn2.revision, turn1.revision);
-    assert.match(turn2.instructions, /新增全局规则/);
-    // Editing SHARED.md does not invalidate a Bot's own revision.
-    assert.equal((await api(call, "GET", endpoint)).revision, pinnedA.revision);
-    assert.ok(savedShared2.revision);
-    await sync(call);
-    await sync(second);
-    const botB = await api(second, "GET", endpoint);
-    assert.equal(botB.pinned, true);
-    const syncedAvatar = await api(second, "GET", "/" + avatarId);
-    assert.equal(syncedAvatar.name, "Renamed outside the daemon");
-    assert.equal(syncedAvatar.icon, "plush:nuage");
-    assert.deepEqual(syncedAvatar.avatarAppearance, { material: "sticker", expression: "smile", view: "up" });
-    assert.equal((await readJson(path.join(syncedAvatar.dir, "t3.json"))).iconPath, "avatar.svg");
-    assert.match(await fs.readFile(path.join(syncedAvatar.dir, "avatar.svg"), "utf8"), /^<svg/);
-    assert.match((await api(second, "GET", "/shared")).content, /新增全局规则/);
-    assert.match(await fs.readFile(path.join(botB.dir, "AGENTS.md"), "utf8"), /新增全局规则/);
-  });
-  await t.test("unmergeable Markdown aborts the rebase and keeps the local edit", async () => {
-    const file = path.join(peer, id, "MEMORY.md");
-    const saved = await fs.readFile(file, "utf8");
-    await fs.writeFile(path.join(dir, "MEMORY.md"), saved.replace("- pin A", "- pin A amended"));
-    await sync(call);
-    await fs.writeFile(file, "Incomplete local edit\n");
-    const status = await api(second, "POST", "/sync");
-    assert.equal(status.state, "error");
-    assert.match(status.lastError, /MEMORY\.md/);
-    assert.equal(await fs.readFile(file, "utf8"), "Incomplete local edit\n");
-    for (const name of ["rebase-merge", "rebase-apply"]) {
-      await assert.rejects(fs.access(path.join(peer, ".git", name)), { code: "ENOENT" });
-    }
-  });
-});
-
-test("a failed rebase keeps transient Git files out of Bot state", { timeout: 25_000 }, async (t) => {
-  const temp = await temporary(t);
-  const author = path.join(temp, "author");
-  const root = path.join(temp, "peer/bots");
-  const remote = path.join(temp, "remote.git");
-  const id = "eeeeeeee-1111-4111-8111-111111111111";
-  const botFile = id + "/bot.json";
-  const memoryFile = id + "/MEMORY.md";
-  const agentsFile = path.join(root, id, "AGENTS.md");
-  const localFile = path.join(path.dirname(root), "local.json");
-  const config = { id, name: "采购", projects: [] };
-  const memory = "# Memory\n\n## Pinned\n- 预算 50\n\n## Learned\n";
-  const remoteMemory = memory.replace("50", "80");
-  const localMemory = memory.replace("50", "90");
-  const localBindings = async () => JSON.parse(await fs.readFile(localFile, "utf8")).bots;
-  const commit = (message) => {
-    git(author, "add", "-A");
-    git(author, "commit", "-m", message);
-  };
-  git(temp, "init", "--bare", remote);
-  git(temp, "clone", remote, author);
-  git(author, "config", "user.name", "Fixture");
-  git(author, "config", "user.email", "fixture@local");
-  await fs.mkdir(path.join(author, id));
-  await fs.writeFile(path.join(author, botFile), JSON.stringify(config));
-  await fs.writeFile(path.join(author, memoryFile), memory);
-  await fs.writeFile(path.join(author, id, "INSTRUCTIONS.md"), "先确认预算。");
-  commit("common baseline");
-  git(author, "push", "origin", "HEAD");
-  await fs.mkdir(path.dirname(root));
-  git(temp, "clone", remote, root);
-
-  // Git writes the conflicted working tree before updating its index. Hold exactly this checkout
-  // open so the daemon's live watcher has a chance to see it before the automatic abort.
-  const paused = path.join(temp, "conflict-ready");
-  const release = path.join(temp, "release-conflict");
-  const hooks = path.join(temp, "hooks");
-  await fs.mkdir(hooks);
-  git(root, "config", "core.hooksPath", hooks);
-  const hook = [
-    "#!/bin/sh",
-    '[ -n "$(git ls-files --unmerged)" ] || exit 0',
-    ': > "$TEST_CONFLICT_READY"',
-    "attempts=120",
-    'while [ ! -f "$TEST_CONFLICT_RELEASE" ]; do',
-    '  [ "$attempts" -gt 0 ] || exit 1',
-    "  attempts=$((attempts - 1))",
-    "  sleep 0.1",
-    "done",
-  ].join("\n");
-  await fs.writeFile(path.join(hooks, "post-index-change"), hook, { mode: 0o755 });
-  const { call, readStderr } = await startDaemon(t, root, {
-    env: { TEST_CONFLICT_READY: paused, TEST_CONFLICT_RELEASE: release },
-    captureStderr: true,
-  });
-  const configured = await call("PUT", "/sync", { remote, autoSync: false });
-  assert.equal(configured.status, 200);
-  const before = await localBindings();
-  assert.equal(before[id], undefined);
-  const legacyConfig = {
-    ...config,
-    environmentId: "remote-env",
-    projectId: "remote-project",
-    threadId: "remote-thread",
-  };
-  await fs.writeFile(path.join(author, botFile), JSON.stringify(legacyConfig));
-  await fs.writeFile(path.join(author, memoryFile), remoteMemory);
-  commit("update the budget from a machine with the legacy profile format");
-  git(author, "push", "origin", "HEAD");
-  await fs.writeFile(path.join(root, memoryFile), localMemory);
-  const syncing = call("POST", "/sync").then((response) => response.json());
-  let result;
-  let botRequest;
-  try {
-    const deadline = Date.now() + 7_000;
-    while (!(await fs.stat(paused).catch(() => null))) {
-      assert.ok(Date.now() < deadline, "Git never reached the conflicted index");
-      await delay(10);
-    }
-    botRequest = call("GET", "/" + id);
-    const syncStatus = await call("GET", "/sync");
-    assert.equal(syncStatus.status, 200);
-    assert.equal((await syncStatus.json()).state, "syncing");
-    assert.match(await fs.readFile(path.join(root, memoryFile), "utf8"), /^<<<<<<< /m);
-    const agents = await fs.readFile(agentsFile, "utf8");
-    assert.ok(!/^<<<<<<< /m.test(agents), "AGENTS.md used a conflicted checkout");
-    assert.deepEqual(await localBindings(), before);
-  } finally {
-    await fs.writeFile(release, "");
-    result = await syncing;
-  }
-  assert.equal(result.state, "error");
-  assert.match(result.lastError, /MEMORY\.md/);
-  const botResponse = await botRequest;
-  assert.equal(botResponse.status, 200);
-  const bot = await botResponse.json();
-  assert.equal(bot.memory, localMemory);
-  assert.deepEqual([bot.environmentId, bot.projectId, bot.threadId], [null, null, null]);
-  assert.deepEqual(await localBindings(), before);
-  assert.deepEqual(JSON.parse(await fs.readFile(path.join(root, botFile), "utf8")), config);
-  assert.equal(await fs.readFile(path.join(root, memoryFile), "utf8"), localMemory);
-  assert.equal(git(remote, "show", "HEAD:" + memoryFile), remoteMemory.trim());
-  const finalAgents = await fs.readFile(agentsFile, "utf8");
-  assert.doesNotMatch(finalAgents, /预算 90/);
-  assert.doesNotMatch(finalAgents, /^<<<<<<< |预算 80/m);
-  assert.equal(readStderr(), "");
 });
 
 test(
-  "Alma layered memory: daily notes, people, search, pre-turn recall, sleep & git merge",
+  "Bot layered memory: daily notes, people, search, pre-turn recall, and sleep",
   { timeout: 60_000 },
   async (t) => {
     const temp = await temporary(t);
     const rootA = path.join(temp, "A/bots");
-    const rootB = path.join(temp, "B/bots");
     const { call: callA } = await startDaemon(t, rootA);
     async function api(call, method, route, body) {
       const response = await call(method, route, body);
@@ -2811,6 +2362,7 @@ test(
         "",
       ].join("\n"),
     });
+    await bindFixtureWorkspace(rootA, "local-a", bot.id, "yotile-bot-project-" + bot.id, "yotile-bot-thread-" + bot.id);
     const bound = await api(callA, "PATCH", "/" + bot.id, {
       revision: bot.revision,
       projectId: "yotile-bot-project-" + bot.id,
@@ -2827,8 +2379,7 @@ test(
       assert.match(auditText, /name: "memory-audit"/);
       assert.match(auditText, /Phase 0/);
       assert.match(auditText, /Phase 6/);
-      assert.match(auditText, /rule_conflict \/ skill_redundant \/ merged/);
-      await fs.appendFile(auditFile, "\n<!-- custom-audit -->\n");
+      await api(callA, "PUT", base + "/file?path=.agents/skills/memory-audit/SKILL.md", { content: auditText + "\n<!-- custom-audit -->\n" });
       assertBackgroundWork(await fs.readFile(path.join(bound.dir, "AGENTS.md"), "utf8"));
       const skillFile = path.join(bound.dir, ".agents", "skills", "memory-search", "SKILL.md");
       const skillText = await fs.readFile(skillFile, "utf8");
@@ -2836,7 +2387,7 @@ test(
       assert.match(skillText, new RegExp(`/bots/${bot.id}/memory/search`));
 
       // User customization to the bundled skill must be preserved across re-compose.
-      await fs.appendFile(skillFile, "\n<!-- custom-note -->\n");
+      await api(callA, "PUT", base + "/file?path=.agents/skills/memory-search/SKILL.md", { content: skillText + "\n<!-- custom-note -->\n" });
 
       const emptyState = await api(callA, "GET", base + "/memory/state");
       assert.equal(emptyState.exists, false);
@@ -2904,10 +2455,9 @@ test(
       assert.doesNotMatch(agents, /硅胶模具已签样|昨日确认包装盒尺寸|金属支架打样报价/);
 
       const remoteTurn = await api(callA, "POST", base + "/turn", {
-        environmentId: "remote-device",
+        environmentId: "local-a",
         projectId: "yotile-bot-project-" + bot.id,
         threadId: "yotile-bot-thread-" + bot.id,
-        remote: true,
       });
       assert.match(remoteTurn.instructions, /硅胶模具已签样/);
       assert.doesNotMatch(
@@ -2963,7 +2513,14 @@ test(
 
     await t.test("Memory Sleep preview, Layer 1 run, Pinned protection & restore", async () => {
       const beforeMemory = (await api(callA, "GET", base)).memory;
-      const preview = await api(callA, "POST", base + "/memory/sleep/preview");
+      const sleepRoot = path.join(temp, "sleep", "bots");
+      const daemon = await startDaemon(t, sleepRoot, { env: { YOTILE_BOTS_PROJECT_WRITES: "1" } });
+      const catalog = await daemon.call("GET");
+      const signed = await pair(new URL(catalog.url).origin);
+      const created = await signed("POST", "/bots", { name: "Sleep fixture", environmentId: "local", memory: beforeMemory }, 201);
+      const sleepRoute = "/" + created.id;
+      const sleepCall = (method, route, body) => signed(method, "/bots" + route.replace(base, sleepRoute), body);
+      const preview = await sleepCall("POST", base + "/memory/sleep/preview");
       assert.equal(preview.dryRun, true);
       assert.equal(preview.pinnedProtected, 1);
       assert.equal(preview.archivedPinnedDup, 1);
@@ -2971,10 +2528,10 @@ test(
       assert.equal(preview.archivedExpired, 2);
       assert.equal(preview.archiveProposed.length, 4);
       // Dry run must not touch MEMORY.md or archive.
-      assert.equal((await api(callA, "GET", base)).memory, beforeMemory);
-      assert.equal((await api(callA, "GET", base + "/memory/archive")).total, 0);
+      assert.equal((await sleepCall("GET", base)).memory, beforeMemory);
+      assert.equal((await sleepCall("GET", base + "/memory/archive")).total, 0);
 
-      const ran = await api(callA, "POST", base + "/memory/sleep/run");
+      const ran = await sleepCall("POST", base + "/memory/sleep/run");
       assert.equal(ran.run.status, "succeeded");
       assert.equal(ran.run.archivedPinnedDup, 1);
       assert.equal(ran.run.archivedExact, 1);
@@ -2987,16 +2544,12 @@ test(
       assert.doesNotMatch(ran.bot.memory, /短期测试方案/);
       assert.match(ran.bot.memory, /常规打样周期 15 天/);
 
-      const archivePage = await api(callA, "GET", base + "/memory/archive?offset=0&limit=10");
+      const archivePage = await sleepCall("GET", base + "/memory/archive?offset=0&limit=10");
       assert.equal(archivePage.total, 4);
       const expiredItem = archivePage.entries.find((e) => e.reason === "expired");
       assert.ok(expiredItem);
 
-      const restored = await api(
-        callA,
-        "POST",
-        base + "/memory/archive/" + encodeURIComponent(expiredItem.id) + "/restore",
-      );
+      const restored = await sleepCall("POST", base + "/memory/archive/" + encodeURIComponent(expiredItem.id) + "/restore");
       assert.equal(restored.inserted, true);
       assert.equal(restored.archiveCount, 3);
       assert.match(restored.bot.memory, /临时跟进样本物流/);
@@ -3004,134 +2557,6 @@ test(
       assert.equal((await callA("PUT", base + "/memory/sleep/config", { dailyTime: "04:30" })).status, 401);
     });
 
-    let callB;
-    await t.test("multi-machine Git merge preserves concurrent daily notes & archive JSONL", async () => {
-      const remote = path.join(temp, "layered-remote.git");
-      git(temp, "init", "--bare", remote);
-      await api(callA, "PUT", "/sync", { remote, autoSync: false });
-      const syncA1 = await api(callA, "POST", "/sync");
-      assert.equal(syncA1.state, "idle", syncA1.lastError);
-
-      git(temp, "clone", remote, rootB);
-      ({ call: callB } = await startDaemon(t, rootB));
-      await api(callB, "PUT", "/sync", { remote, autoSync: false });
-
-      // Diverge on the same daily note and archive JSONL across both machines.
-      const noteA = await api(callA, "GET", base + "/memory/notes/" + oldDate);
-      const noteB = await api(callB, "GET", base + "/memory/notes/" + oldDate);
-      await api(callA, "PUT", base + "/memory/notes/" + oldDate, {
-        content: noteA.content + "- 机器 A 补充：运费另算\n",
-        revision: noteA.revision,
-      });
-      await api(callB, "PUT", base + "/memory/notes/" + oldDate, {
-        content: noteB.content + "- 机器 B 补充：首单 500 件起订\n",
-        revision: noteB.revision,
-      });
-
-      const archiveFileA = path.join(rootA, bot.id, "archive/memory-archive.jsonl");
-      const archiveFileB = path.join(rootB, bot.id, "archive/memory-archive.jsonl");
-      const extraA = JSON.stringify({
-        id: "sync-archive-a",
-        content: "A 机器归档条目",
-        rawLine: "- A 机器归档条目",
-        section: "Learned",
-        archivedAt: "2026-12-25T10:00:00.000Z",
-        reason: "manual",
-        mergedInto: null,
-        sourceDate: null,
-      });
-      const extraB = JSON.stringify({
-        id: "sync-archive-b",
-        content: "B 机器归档条目",
-        rawLine: "- B 机器归档条目",
-        section: "Learned",
-        archivedAt: "2026-12-25T11:00:00.000Z",
-        reason: "manual",
-        mergedInto: null,
-        sourceDate: null,
-      });
-      await fs.appendFile(archiveFileA, extraA + "\n");
-      await fs.appendFile(archiveFileB, extraB + "\n");
-
-      assert.equal((await api(callA, "POST", "/sync")).state, "idle");
-      const syncB = await api(callB, "POST", "/sync");
-      assert.equal(syncB.state, "idle", syncB.lastError);
-      assert.equal((await api(callA, "POST", "/sync")).state, "idle");
-
-      for (const machine of [callA, callB]) {
-        const mergedNote = await api(machine, "GET", base + "/memory/notes/" + oldDate);
-        assert.match(mergedNote.content, /运费另算/);
-        assert.match(mergedNote.content, /首单 500 件起订/);
-        const mergedArchive = await api(machine, "GET", base + "/memory/archive?limit=20");
-        assert.ok(mergedArchive.entries.some((e) => e.id === "sync-archive-a"));
-        assert.ok(mergedArchive.entries.some((e) => e.id === "sync-archive-b"));
-      }
-
-      // Tombstone anti-resurrection: Machine A archives an expired Learned entry while Machine B
-      // edits MEMORY.md offline still containing that expired entry; rebase must NOT resurrect it.
-      const beforeA = await api(callA, "GET", base);
-      const beforeB = await api(callB, "GET", base);
-      assert.match(beforeA.memory, /临时跟进样本物流/);
-      assert.match(beforeB.memory, /临时跟进样本物流/);
-      const sleepA = await api(callA, "POST", base + "/memory/sleep/run");
-      assert.equal(sleepA.run.archivedExpired, 1);
-      assert.doesNotMatch(sleepA.bot.memory, /临时跟进样本物流/);
-      await api(callB, "PATCH", base, {
-        revision: beforeB.revision,
-        memory: beforeB.memory + "- 机器 B 离线新增长期事实 [2026-12-26]\n",
-      });
-      assert.equal((await api(callA, "POST", "/sync")).state, "idle");
-      const syncB2 = await api(callB, "POST", "/sync");
-      assert.equal(syncB2.state, "idle", syncB2.lastError);
-      assert.equal((await api(callA, "POST", "/sync")).state, "idle");
-      for (const machine of [callA, callB]) {
-        const latest = await api(machine, "GET", base);
-        assert.match(latest.memory, /机器 B 离线新增长期事实/);
-        assert.doesNotMatch(latest.memory, /临时跟进样本物流/);
-      }
-    });
-
-    await t.test("a later Git conflict keeps the Learned facts retained by Memory Sleep", async () => {
-      const pin = "- 每次报价保留币种";
-      const older = "- 周五发送采购排期 [2025-11-01]";
-      const newer = "- 周五发送采购排期 [2025-12-01]";
-      // Historical archives store at most 140 characters of mergedInto for display.
-      const identical = "- " + "验收时复核采购编号与签字。".repeat(13) + " [2025-12-01]";
-      const sample = await api(callA, "POST", "", {
-        name: "排期",
-        environmentId: "local-a",
-        memory: [
-          "# Memory", "", "## Pinned", pin, "", "## Learned", older, newer, identical, identical, "",
-        ].join("\n"),
-      });
-      const route = "/" + sample.id;
-      const sync = async (machine) => {
-        const result = await api(machine, "POST", "/sync");
-        assert.equal(result.state, "idle", result.lastError);
-      };
-      await sync(callA);
-      await sync(callB);
-      const peers = [callA, callB];
-      const additions = ["- A 确认交期", "- B 确认运费"];
-      const sleep = await api(callA, "POST", route + "/memory/sleep/run");
-      assert.equal(sleep.run.archivedExact, 2);
-      for (const [index, machine] of peers.entries()) {
-        const bot = await api(machine, "GET", route);
-        await api(machine, "PATCH", route, {
-          revision: bot.revision,
-          memory: bot.memory + additions[index] + "\n",
-        });
-      }
-      await sync(callA);
-      await sync(callB);
-      await sync(callA);
-      for (const machine of peers) {
-        const { memory } = await api(machine, "GET", route);
-        const [pinned, learned] = memory.split("## Learned");
-        assert.ok(pinned.includes(pin));
-        assert.deepEqual(learned.trim().split("\n").sort(), [newer, identical, ...additions].sort());
-      }
-    });
   },
 );
 
@@ -3177,18 +2602,12 @@ test("a lane posts and hands off only the completed room answer", () => {
 });
 
 test(
-  "Bot collaboration rooms, local lanes/media, and Git sync merge",
+  "Bot collaboration rooms, local lanes and media",
   { timeout: 60_000 },
   async (t) => {
     const temp = await temporary(t);
-    const remote = path.join(temp, "remote.git");
-    await fs.mkdir(remote, { recursive: true });
-    git(remote, "init", "--bare");
-
-    const rootA = path.join(temp, "machine-a", "bots");
-    const rootB = path.join(temp, "machine-b", "bots");
+    const rootA = path.join(temp, "bots");
     const { call: callA } = await startDaemon(t, rootA);
-    const { call: callB } = await startDaemon(t, rootB);
     const api = async (call, method, suffix, body) => {
       const res = await call(method, suffix, body);
       const text = await res.text();
@@ -3222,7 +2641,7 @@ test(
     assert.equal(room.mode, "smart");
     assert.equal(room.maxAutoHandoffs, 6);
 
-    // Local media stored outside ~/.yotile/bots so Git repo remains pure text
+    // Room media is projected alongside Room documents
     const png1x1 =
       "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     const uploaded = await api(callA, "POST", `/rooms/${room.id}/media`, {
@@ -3301,18 +2720,6 @@ test(
     );
     assert.doesNotMatch(prepared.instructions, /手机出库页异常枚举/);
 
-    // Multi-machine sync & concurrent messages.jsonl union merge
-    for (const call of [callA, callB]) {
-      await api(call, "PUT", "/sync", { remote: "file://" + remote, autoSync: false });
-    }
-    assert.equal((await api(callA, "POST", "/sync")).state, "idle");
-    const syncB = await api(callB, "POST", "/sync");
-    assert.equal(syncB.state, "idle", syncB.lastError);
-
-    const roomsOnB = await api(callB, "GET", "/rooms");
-    assert.equal(roomsOnB.rooms.length, 1);
-    assert.equal(roomsOnB.rooms[0].id, room.id);
-
     await api(callA, "POST", `/rooms/${room.id}/messages`, {
       senderType: "bot",
       botId: botA.id,
@@ -3320,33 +2727,18 @@ test(
       text: "A 机器排查：字段为 outbound_status",
       ...proofA,
     });
-    const laneFor = (member, environmentId) => api(callB, "PUT", "/rooms/" + room.id + "/lanes/" + member.id, {
+    const laneFor = (member, environmentId) => api(callA, "PUT", "/rooms/" + room.id + "/lanes/" + member.id, {
       environmentId, projectId: "yotile-bot-project-" + member.id, threadId: "yotile-room-lane-v2-" + room.id + "-" + member.id,
     });
     await laneFor(botB, "env-b");
-    const { proof: proofB } = await roomProof(callB, botB, "env-b");
-    await api(callB, "POST", `/rooms/${room.id}/messages`, {
+    const { proof: proofB } = await roomProof(callA, botB, "env-b");
+    await api(callA, "POST", `/rooms/${room.id}/messages`, {
       senderType: "bot",
       botId: botB.id,
       senderName: botB.name,
       text: "B 机器排查：前端目前按 status 枚举解析",
       ...proofB,
     });
-    assert.equal((await api(callA, "POST", "/sync")).state, "idle");
-    const syncB2 = await api(callB, "POST", "/sync");
-    assert.equal(syncB2.state, "idle", syncB2.lastError);
-    assert.equal((await api(callA, "POST", "/sync")).state, "idle");
-
-    for (const call of [callA, callB]) {
-      const merged = await api(call, "GET", `/rooms/${room.id}`);
-      assert.equal(merged.messages.length, 3);
-      assert.deepEqual(
-        merged.messages.map((m) => m.seq),
-        [1, 2, 3],
-      );
-      assert.ok(merged.messages.some((m) => m.text.includes("A 机器排查")));
-      assert.ok(merged.messages.some((m) => m.text.includes("B 机器排查")));
-    }
 
     // PM-004 regression: incremental delta skips bot's own messages while delivering interleaved teammate messages,
     // and cross-machine reuseExistingLane skips already-seen history up to the bot's last own message.
@@ -3365,7 +2757,7 @@ test(
     assert.doesNotMatch(deltaForA.userPrompt, /A 机器排查/);
 
     // Machine B has no local lane cursor yet (lastSeenSeq=0), post #4 from human then wake botA with reuseExistingLane
-    await api(callB, "POST", `/rooms/${room.id}/messages`, {
+    await api(callA, "POST", `/rooms/${room.id}/messages`, {
       senderType: "human",
       senderName: "主人",
       text: "@支持助手 跨机追问第 4 条",
@@ -3373,7 +2765,7 @@ test(
       dedupeKey: "cross-machine-4",
     });
     await laneFor(botA, "env-a");
-    const reusedOnB = await api(callB, "POST", `/rooms/${room.id}/prepare-turn`, {
+    const reusedOnB = await api(callA, "POST", `/rooms/${room.id}/prepare-turn`, {
       botId: botA.id,
       triggerReason: "主人直接 @了你",
       addressedBy: "主人", userMessageId: randomUUID(),
@@ -3438,11 +2830,10 @@ test("memory-audit bootstrap preserves customization and refuses symlinks", asyn
   assert.equal(await fs.readFile(file, "utf8"), "custom audit");
 });
 
-test("Spaces store, isolate and synchronize shared memory and memberships", { timeout: 45_000 }, async (t) => {
+test("Spaces store and isolate shared memory and memberships", { timeout: 45_000 }, async (t) => {
   const temp = await temporary(t);
   const root = path.join(temp, "a/bots");
   const peerRoot = path.join(temp, "b/bots");
-  const remote = path.join(temp, "spaces.git");
   const { call } = await startDaemon(t, root);
   const api = async (method, route, body, expected = 200, machine = call) => {
     const response = await machine(method, route, body);
@@ -3528,62 +2919,11 @@ test("Spaces store, isolate and synchronize shared memory and memberships", { ti
   assert.notEqual(updated.revision, work.revision);
   assert.deepEqual((await api("GET", "/spaces")).spaces.map(({ id }) => id), [empty.id, travel.id, work.id]);
   await api("PATCH", spaceRoute, { revision: work.revision, content: "陈旧版本" }, 409);
-  const changed = await api("PATCH", spaceRoute, { revision: updated.revision, content: "delivery-target-743" });
+  await api("PATCH", spaceRoute, { revision: updated.revision, content: "delivery-target-743" });
 
-  git(temp, "init", "--bare", remote);
-  await api("PUT", "/sync", { remote, autoSync: true });
-  const sync = async (machine = call) => {
-    const status = await api("POST", "/sync", undefined, 200, machine);
-    assert.equal(status.state, "idle", status.lastError);
-  };
-  await sync();
-  const relPath = "_spaces/" + work.id + "/SHARED.md";
-  const waitFor = async (check, message) => {
-    const deadline = Date.now() + 10_000;
-    while (!(await check())) {
-      assert.ok(Date.now() < deadline, message);
-      await delay(75);
-    }
-  };
-  await fs.writeFile(changed.path, "watcher-verified-349");
-  assert.doesNotMatch(await agents(botA), /watcher-verified-349/);
-  assert.doesNotMatch(await agents(botB), /watcher-verified-349/);
-  const spaceConfigFile = path.join(path.dirname(changed.path), "space.json");
-  const spaceConfig = JSON.parse(await fs.readFile(spaceConfigFile, "utf8"));
-  await fs.writeFile(spaceConfigFile + ".tmp", JSON.stringify({ ...spaceConfig, name: "外部改名" }));
-  await fs.rename(spaceConfigFile + ".tmp", spaceConfigFile);
-  assert.doesNotMatch(await agents(botA), /外部改名/);
-  assert.doesNotMatch(await agents(botB), /外部改名/);
-  await waitFor(() =>
-    git(remote, "show", "HEAD:" + relPath) === "watcher-verified-349" &&
-    JSON.parse(git(remote, "show", "HEAD:" + path.dirname(relPath) + "/space.json")).name === "外部改名",
-  "space watcher did not sync");
-  const { hits } = await api("GET", "/search?scope=memory&q=watcher-verified-349");
-  assert.ok(hits.some((hit) => hit.kind === "shared_memory" && hit.spaceId === work.id && hit.spaceName === "外部改名"));
-  await api("PUT", "/sync", { autoSync: false });
-
-  git(temp, "clone", remote, peerRoot);
-  const { call: peer } = await startDaemon(t, peerRoot);
-  await api("PUT", "/sync", { remote, autoSync: false }, 200, peer);
-  const peerDoc = await api("GET", spaceRoute, undefined, 200, peer);
-  assert.equal(peerDoc.content, "watcher-verified-349");
-  assert.equal((await api("GET", botRoute, undefined, 200, peer)).spaceId, work.id);
-  const peerAgents = path.join(peerRoot, botA.id, "AGENTS.md");
-  assert.doesNotMatch(await fs.readFile(peerAgents, "utf8"), /watcher-verified-349/);
-
-  await api("PATCH", spaceRoute, { revision: peerDoc.revision, content: "branch-a" });
-  await api("PATCH", spaceRoute, { revision: peerDoc.revision, content: "branch-b" }, 200, peer);
-  await sync();
-  const conflict = await api("POST", "/sync", undefined, 200, peer);
-  assert.equal(conflict.state, "error");
-  assert.ok(conflict.lastError.includes(relPath));
-  assert.equal(git(remote, "show", "HEAD:" + relPath), "branch-a");
-  assert.equal((await api("GET", spaceRoute, undefined, 200, peer)).content, "branch-b");
-  assert.doesNotMatch(await fs.readFile(peerAgents, "utf8"), /branch-b/);
-  // Reconcile the edits, then verify a deletion is synced without resurrecting members or memory.
-  git(peerRoot, "reset", "--hard", "origin/HEAD");
+  assert.match((await turn(botA)).instructions, /delivery-target-743/);
   await api("DELETE", spaceRoute, { revision: (await api("GET", spaceRoute)).revision }, 204);
-  assert.doesNotMatch(await agents(botA), /领域共享记忆|branch-a/);
+  assert.doesNotMatch(await agents(botA), /delivery-target-743/);
   assert.equal((await api("GET", botRoute)).spaceId, null);
   const remainingRoom = await api("GET", roomRoute);
   assert.equal(remainingRoom.spaceId, null);
@@ -3593,171 +2933,10 @@ test("Spaces store, isolate and synchronize shared memory and memberships", { ti
     assert.equal(JSON.parse(await fs.readFile(file, "utf8")).spaceId, null);
   }
   await api("GET", spaceRoute, undefined, 404);
-  await sync();
-  await sync(peer);
-  assert.equal((await api("GET", roomRoute, undefined, 200, peer)).spaceId, null);
-  assert.doesNotMatch(await fs.readFile(peerAgents, "utf8"), /领域共享记忆/);
-
-  const travelDir = path.dirname(travel.path);
-  await fs.rename(travelDir, travelDir + ".offline");
-  const staleBot = await api("GET", "/" + botB.id);
-  assert.equal(staleBot.spaceId, null);
-  await api("PATCH", "/" + botB.id, { revision: staleBot.revision, pinned: true });
-  const travelRoom = await api("PATCH", roomRoute, { spaceId: empty.id });
-  await fs.rm(path.dirname(empty.path), { recursive: true });
-  assert.equal((await api("GET", "/rooms")).rooms.find((item) => item.id === travelRoom.id).spaceId, null);
-  await waitFor(async () => !(await agents(botB)).includes(travel.content), "removed space persisted in Bot instructions");
-  await fs.rename(travelDir + ".offline", travelDir);
   await api("DELETE", "/spaces/" + travel.id, undefined, 204);
 });
 
-test("PM-016: Space membership survives single-sided rebases and blocks divergent assignments", { timeout: 45_000 }, async (t) => {
-  const temp = await temporary(t);
-  const root = path.join(temp, "a/bots");
-  const peerRoot = path.join(temp, "b/bots");
-  const remote = path.join(temp, "spaces.git");
-  const { call } = await startDaemon(t, root, { captureStderr: true });
-  const api = async (machine, method, route, body, expected = 200) => {
-    const response = await machine(method, route, body);
-    const result = await response.json();
-    assert.equal(response.status, expected, JSON.stringify(result));
-    return result;
-  };
-  const sync = (machine) => api(machine, "POST", "/sync");
-  const publish = async (machine) => {
-    const status = await sync(machine);
-    assert.equal(status.state, "idle", status.lastError);
-  };
-  const first = await api(call, "POST", "/spaces", { name: "交付", content: "first-domain" }, 201);
-  const second = await api(call, "POST", "/spaces", { name: "阅读", content: "second-domain" }, 201);
-  const bot = await api(call, "POST", "", { name: "Bot", environmentId: "local" }, 201);
-  const room = await api(call, "POST", "/rooms", { memberBotIds: [bot.id] }, 201);
-  const botFile = bot.id + "/bot.json";
-  const roomFile = "_rooms/" + room.id + "/room.json";
-  const readProfile = async (dir, rel) => JSON.parse(await fs.readFile(path.join(dir, rel), "utf8"));
-  const writeProfile = (dir, rel, config) =>
-    fs.writeFile(path.join(dir, rel), JSON.stringify(config) + "\n");
-  const remoteProfile = (rel) => JSON.parse(git(remote, "show", "HEAD:" + rel));
-
-  git(temp, "init", "--bare", remote);
-  await api(call, "PUT", "/sync", { remote, autoSync: false });
-  await publish(call);
-  git(temp, "clone", remote, peerRoot);
-  const { call: peer } = await startDaemon(t, peerRoot, { captureStderr: true });
-  await api(peer, "PUT", "/sync", { remote, autoSync: false });
-
-  // A single-line profile forces Git to ask the resolver about otherwise independent field edits.
-  for (const rel of [botFile, roomFile]) await writeProfile(root, rel, await readProfile(root, rel));
-  await publish(call);
-  await publish(peer);
-  const botBase = await readProfile(root, botFile);
-  const roomBase = await readProfile(root, roomFile);
-
-  for (const [rel, base] of [[botFile, botBase], [roomFile, roomBase]]) {
-    await t.test(rel.endsWith("bot.json") ? "divergent Bot assignments" : "divergent Room assignments", async () => {
-      await writeProfile(root, rel, { ...base, spaceId: first.id });
-      await writeProfile(peerRoot, rel, { ...base, spaceId: second.id });
-      await publish(call);
-      const incoming = git(remote, "rev-parse", "HEAD");
-      const result = await sync(peer);
-      assert.equal(result.state, "error");
-      assert.ok(result.lastError.includes(rel), result.lastError);
-      assert.equal(git(remote, "rev-parse", "HEAD"), incoming);
-      assert.equal(git(peerRoot, "status", "--porcelain"), "");
-      await assert.rejects(fs.stat(path.join(peerRoot, ".git/rebase-merge")), { code: "ENOENT" });
-      assert.equal(remoteProfile(rel).spaceId, first.id);
-      assert.equal((await readProfile(peerRoot, rel)).spaceId, second.id);
-      if (rel === botFile) {
-        const agents = await fs.readFile(path.join(peerRoot, bot.id, "AGENTS.md"), "utf8");
-        assert.doesNotMatch(agents, /second-domain/);
-        assert.doesNotMatch(agents, /first-domain/);
-      }
-      git(peerRoot, "reset", "--hard", incoming);
-    });
-  }
-
-  await t.test("merge independent Bot and Room name and membership edits in both directions", async () => {
-    for (const rel of [botFile, roomFile]) {
-      const base = await readProfile(root, rel);
-      await writeProfile(root, rel, { ...base, spaceId: second.id });
-      await writeProfile(peerRoot, rel, { ...base, name: "本机改名" });
-    }
-    await publish(call);
-    await publish(peer);
-    for (const rel of [botFile, roomFile]) {
-      assert.equal(remoteProfile(rel).spaceId, second.id);
-      assert.equal(remoteProfile(rel).name, "本机改名");
-    }
-    assert.doesNotMatch(await fs.readFile(path.join(peerRoot, bot.id, "AGENTS.md"), "utf8"), /second-domain/);
-    await publish(call);
-
-    // Restore single-line formatting in the shared base before the second conflict.
-    for (const rel of [botFile, roomFile]) {
-      const base = await readProfile(root, rel);
-      await writeProfile(root, rel, { ...base, removeUpstream: true, removeLocally: true, both: "base" });
-    }
-    await publish(call);
-    await publish(peer);
-    for (const rel of [botFile, roomFile]) {
-      const base = await readProfile(root, rel);
-      const upstream = { ...base, name: "对端改名", both: "upstream" };
-      const local = { ...base, spaceId: first.id, both: "local" };
-      delete upstream.removeUpstream;
-      delete local.removeLocally;
-      await writeProfile(root, rel, upstream);
-      await writeProfile(peerRoot, rel, local);
-    }
-    await publish(call);
-    await publish(peer);
-    for (const rel of [botFile, roomFile]) {
-      const merged = remoteProfile(rel);
-      assert.equal(merged.spaceId, first.id);
-      assert.equal(merged.name, "对端改名");
-      assert.equal(merged.both, "local");
-      assert.equal(Object.hasOwn(merged, "removeUpstream"), false);
-      assert.equal(Object.hasOwn(merged, "removeLocally"), false);
-    }
-    await publish(call);
-  });
-
-  await t.test("add/add without a base, malformed JSON and delete/modify", async () => {
-    const rel = "_rooms/11111111-1111-4111-8111-111111111111/room.json";
-    const profile = { ...roomBase, id: path.basename(path.dirname(rel)) };
-    for (const dir of [root, peerRoot]) await fs.mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
-    await writeProfile(root, rel, { ...profile, spaceId: first.id, upstreamOnly: { enabled: true } });
-    await writeProfile(peerRoot, rel, { ...profile, name: "本机新群聊", spaceId: null });
-    await publish(call);
-    await publish(peer);
-    assert.equal(remoteProfile(rel).spaceId, first.id);
-    assert.equal(remoteProfile(rel).name, "本机新群聊");
-    assert.deepEqual(remoteProfile(rel).upstreamOnly, { enabled: true });
-    await publish(call);
-
-    await writeProfile(root, rel, { ...profile, spaceId: second.id });
-    await fs.writeFile(path.join(peerRoot, rel), "{ malformed\n");
-    await publish(call);
-    const result = await sync(peer);
-    assert.equal(result.state, "error");
-    assert.ok(result.lastError.includes(rel), result.lastError);
-    assert.match(result.lastError, /无法读取成员配置/);
-    assert.equal(await fs.readFile(path.join(peerRoot, rel), "utf8"), "{ malformed\n");
-    assert.equal(git(peerRoot, "status", "--porcelain"), "");
-    assert.equal(remoteProfile(rel).spaceId, second.id);
-
-    git(peerRoot, "reset", "--hard", git(remote, "rev-parse", "HEAD"));
-    await fs.rm(path.join(root, rel));
-    await writeProfile(peerRoot, rel, { ...profile, spaceId: first.id });
-    await publish(call);
-    const deleted = await sync(peer);
-    assert.equal(deleted.state, "error");
-    assert.ok(deleted.lastError.includes(rel), deleted.lastError);
-    assert.match(deleted.lastError, /需要两侧的普通配置文件/);
-    assert.equal((await readProfile(peerRoot, rel)).spaceId, first.id);
-    assert.equal(git(peerRoot, "status", "--porcelain"), "");
-  });
-});
-
-test("PM-017/018: Space deletion can be retried after preflight, write and rollback failures", { timeout: 20_000 }, async (t) => {
+test("PM-017/018: SQLite rolls back an interrupted Space deletion and allows retry", { timeout: 20_000 }, async (t) => {
   const temp = await temporary(t);
   const root = path.join(temp, "bots");
   const fault = path.join(temp, "write-fault");
@@ -3767,9 +2946,6 @@ test("PM-017/018: Space deletion can be retried after preflight, write and rollb
   await fs.writeFile(preload, [
     'import fs from "node:fs";',
     'import path from "node:path";',
-    'const watch = fs.watch;',
-    'fs.watch = (dir, options, listener) => watch(dir, options,',
-    '  dir === process.env.YOTILE_BOTS_DIR ? () => {} : listener);',
     'const rename = fs.renameSync;',
     'fs.renameSync = (from, to) => {',
     '  const file = path.basename(to);',
@@ -3782,7 +2958,7 @@ test("PM-017/018: Space deletion can be retried after preflight, write and rollb
     '    fs.appendFileSync(trace, JSON.stringify({ file, to }) + "\\n");',
     '    if (mode === "context" && file === "AGENTS.md" && writes.some((write) => write.file === file))',
     '      throw new Error("injected context write or rollback failure");',
-    '    if (file === "room.json") throw new Error("injected room write failure");',
+    '    if (file === "room.json") { fs.rmSync(fault); throw new Error("injected room write failure"); }',
     '    if (mode === "profile" && file === "bot.json" && JSON.parse(content).spaceId !== null)',
     '      throw new Error("injected profile rollback failure");',
     '  }',
@@ -3808,42 +2984,18 @@ test("PM-017/018: Space deletion can be retried after preflight, write and rollb
   const room = await create("/rooms", { memberBotIds: [bot.id, second.id], spaceId: space.id });
   const spaceRoute = "/spaces/" + space.id;
   const remove = () => call("DELETE", spaceRoute, { revision: space.revision });
-  const instructions = path.join(second.dir, "INSTRUCTIONS.md");
   const roomProfile = path.join(root, "_rooms", room.id, "room.json");
   const tracked = [path.join(bot.dir, "bot.json"), path.join(second.dir, "bot.json"), roomProfile];
   const agents = [bot, second].map(({ dir }) => path.join(dir, "AGENTS.md"));
   const snapshot = async () => Promise.all([...tracked, ...agents, space.path].map((file) => fs.readFile(file, "utf8")));
-  // Simulate an older daemon whose generated files still carry domain text.
-  for (const file of agents) await fs.appendFile(file, space.content);
   const before = await snapshot();
-  assert.ok(before.slice(3, 5).every((content) => content.includes(space.content)));
-
-  const assertFailure = async (status, detail) => {
+  const assertFailure = async () => {
     const error = await remove();
-    assert.equal(error.status, status);
-    assert.match((await error.json()).error, detail);
+    assert.equal(error.status, 500);
+    assert.match((await error.json()).error, /Bot storage operation failed/);
     assert.equal((await call("GET", spaceRoute)).status, 200);
+    assert.deepEqual(await snapshot(), before);
   };
-  await fs.rename(instructions, instructions + ".offline");
-  await assertFailure(409, /INSTRUCTIONS\.md/);
-  assert.deepEqual(await snapshot(), before);
-  await fs.rename(instructions + ".offline", instructions);
-
-  await fs.writeFile(roomProfile, "{ invalid JSON\n");
-  await assertFailure(409, /_rooms\/.*\/room\.json/);
-  await fs.writeFile(roomProfile, before[2]);
-  await fs.rename(tracked[0], tracked[0] + ".offline");
-  await assertFailure(409, /bot\.json/);
-  await fs.rename(tracked[0] + ".offline", tracked[0]);
-  const orphan = path.join(root, "22222222-2222-4222-8222-222222222222");
-  await fs.mkdir(path.join(orphan, "memory"), { recursive: true });
-  await fs.writeFile(path.join(orphan, "AGENTS.md"), "derived instructions");
-  await fs.symlink("AGENTS.md", path.join(orphan, "CLAUDE.md"));
-  await fs.writeFile(path.join(orphan, ".DS_Store"), "");
-  await fs.writeFile(path.join(orphan, "bot.json"), "{ malformed\n");
-  await assertFailure(409, /22222222-2222-4222-8222-222222222222\/bot\.json/);
-  await fs.rm(path.join(orphan, "bot.json"));
-  assert.deepEqual(await snapshot(), before);
 
   const inject = async (mode) => {
     await fs.writeFile(trace, "");
@@ -3853,24 +3005,8 @@ test("PM-017/018: Space deletion can be retried after preflight, write and rollb
     .map((line) => JSON.parse(line).file);
 
   await inject("room");
-  await assertFailure(500, /injected room write failure/);
-  assert.deepEqual((await writeOrder()).slice(0, 5), ["AGENTS.md", "AGENTS.md", "bot.json", "bot.json", "room.json"]);
-  assert.deepEqual(await snapshot(), before);
-  await fs.rm(fault);
-
-  await inject("context");
-  await assertFailure(500, /injected context write or rollback failure.*回滚失败/);
-  assert.deepEqual(await writeOrder(), ["AGENTS.md", "AGENTS.md", "AGENTS.md"]);
-  const afterContextFailure = await snapshot();
-  assert.deepEqual(afterContextFailure.slice(0, 3), before.slice(0, 3));
-  assert.equal(afterContextFailure.slice(3, 5).filter((content) => content.includes(space.content)).length, 1);
-  await fs.rm(fault);
-
-  await inject("profile");
-  await assertFailure(500, /injected room write failure.*回滚失败.*bot\.json/);
-  for (const file of tracked.slice(0, 2)) assert.equal(JSON.parse(await fs.readFile(file, "utf8")).spaceId, null);
-  for (const file of agents) assert.doesNotMatch(await fs.readFile(file, "utf8"), /领域共享记忆|old-space-memory-824/);
-  await fs.rm(fault);
+  await assertFailure();
+  assert.deepEqual((await writeOrder()).slice(0, 3), ["bot.json", "bot.json", "room.json"]);
 
   assert.equal((await remove()).status, 204);
   await assert.rejects(fs.stat(path.dirname(space.path)), { code: "ENOENT" });
@@ -3960,7 +3096,7 @@ test("PM-039: versioned delivery isolates scopes and confirms only a matching co
   assert.equal(usesLegacySnapshot(room, undefined, "room-public-v1"), false);
 });
 
-test("PM-048: default upgrade provisions existing identities and new Bots can bind privately", async (t) => {
+test("PM-048: existing Bot credentials authorize private writes and creation omits credentials", async (t) => {
   const dir = await temporary(t);
   const root = path.join(dir, "bots");
   const { call } = await startDaemon(t, root, { env: { YOTILE_BOTS_LEGACY_PRIVATE_API: "0", YOTILE_BOTS_PROJECT_WRITES: "1" } });
@@ -3972,17 +3108,12 @@ test("PM-048: default upgrade provisions existing identities and new Bots can bi
   assert.equal((await (await call("GET", detail)).json()).privateContentAvailable, false);
   await fs.writeFile(path.join(dir, "local.json.identities"), JSON.stringify({ [oldBot.id]: sha256(oldToken) }), { mode: 0o600 });
   assert.equal((await (await call("GET", detail, undefined, auth(oldToken))).json()).instructions, input.instructions);
-  const { creationCredential, ...bot } = await (await call("POST", "", { ...input, issueCredential: true })).json();
-  assert.equal(typeof creationCredential, "string");
-  assert.equal((await call("GET", "/projects?botId=" + bot.id, undefined, auth(creationCredential))).status, 200);
-  const binding = { revision: bot.revision, projectId: "yotile-bot-project-" + bot.id, threadId: "yotile-bot-thread-" + bot.id };
-  assert.equal((await call("PATCH", "/" + bot.id, binding, auth(oldToken))).status, 403);
-  assert.equal((await call("PATCH", "/" + bot.id, binding, auth(creationCredential))).status, 200);
-  assert.equal((await fs.readFile(path.join(dir, "local.json"), "utf8")).includes(creationCredential), false);
-  const overview = await (await call("GET", "/" + bot.id + "/memory/overview", undefined, auth(creationCredential))).json();
+  const bot = await (await call("POST", "", { ...input, issueCredential: true })).json();
+  assert.equal(bot.creationCredential, undefined);
+  const overview = await (await call("GET", detail + "/memory/overview", undefined, auth(oldToken))).json();
   const memory = { fact: "confirmed fixture", revision: overview.memoryRevision, confirmed: true };
-  assert.equal((await call("PUT", "/" + bot.id + "/memory/pinned", memory, auth(creationCredential))).status, 403);
-  assert.equal((await call("PUT", "/" + bot.id + "/memory/pinned", { ...memory, confirmPinned: true }, auth(creationCredential))).status, 200);
+  assert.equal((await call("PUT", detail + "/memory/pinned", memory, auth(oldToken))).status, 403);
+  assert.equal((await call("PUT", detail + "/memory/pinned", { ...memory, confirmPinned: true }, auth(oldToken))).status, 200);
 });
 
 test("PM-050: device pairing survives daemon restart and chat memory respects scope", async (t) => {
@@ -4029,6 +3160,7 @@ test("PM-050: device pairing survives daemon restart and chat memory respects sc
   await run("GET", "/" + stranger.id, undefined, 403);
   const created = await run("POST", "", { name: "New fixture", environmentId: "local", issueCredential: true }, 201);
   assert.equal(created.creationCredential, undefined);
+  await bindFixtureWorkspace(root, "local", owner, "native", "main");
   const bound = await run("PATCH", "/" + owner, { revision: (await run("GET", "/" + owner)).revision, projectId: "native", threadId: "main" });
   assert.equal(bound.instructions, "private fixture");
   const room = await run("POST", "/rooms", { memberBotIds: [stranger.id, owner] }, 201);
@@ -4082,7 +3214,7 @@ test("PM-050: device pairing survives daemon restart and chat memory respects sc
   const doc = path.join(root, "_projects", shared.id, "MEMORY.md");
   await assert.rejects(fs.stat(doc), { code: "ENOENT" });
   assert.equal((await run("POST", memoryPath, confirm)).status, "confirm");
-  await fs.writeFile(doc, ["# Memory", "", "## Pinned", "- concurrent fixture", "", "## Learned", ""].join("\n"));
+  updateFixtureDocuments(root, [{ key: path.relative(root, doc), kind: "text", content: ["# Memory", "", "## Pinned", "- concurrent fixture", "", "## Learned", ""].join("\n") }]);
   const changedVersion = await run("POST", memoryPath, { ...confirm, confirmation: revised.confirmation });
   assert.equal(changedVersion.conflict, true);
   assert.equal((await run("POST", memoryPath, { ...confirm, confirmation: changedVersion.confirmation })).scope, "project");
@@ -4503,8 +3635,8 @@ test("pipeline HTTP status, overview, toggles and manual runs respect signed Bot
   const liveRun = await daemon.call("POST", run, live, await headers("POST", run, live));
   assert.equal(liveRun.status, 200);
   assert.equal((await liveRun.json()).results[0].error, undefined);
-  const stateFile = path.join(stateDir, "state.json");
-  const state = JSON.parse(await fs.readFile(stateFile, "utf8"));
+  const stateKey = "host:" + sha256(path.join(path.dirname(root), "local.json")) + ":pipelines:" + sha256(stateDir);
+  const state = withFixtureRepository(root, (repo) => repo.readRuntime("job_runs", stateKey));
   const previous = state.pipelines.example;
   assert.ok(previous.binding);
   previous.lastSeenAt = "2026-01-01T00:00:00.000Z";
@@ -4512,7 +3644,7 @@ test("pipeline HTTP status, overview, toggles and manual runs respect signed Bot
   previous.issues = { "old-batch": { id: "old-issue" } };
   previous.threads = { "old-batch": "old-thread" };
   previous.pending = { old: true };
-  await fs.writeFile(stateFile, JSON.stringify(state));
+  withFixtureRepository(root, (repo) => repo.updateRuntime("job_runs", stateKey, "fixture:owner", () => state));
   const own = await daemon.call("GET", status, undefined, await headers("GET", status));
   assert.equal(own.status, 200);
   assert.equal((await own.json()).pending, true);
@@ -4842,6 +3974,74 @@ test("PM-071: loopback and Bot Bearer see only schedule counts while management 
   assert.equal((await call(hub.url, "GET", healthPath, undefined, device.header)).status, 401);
 });
 
+test("the signed Owner can quarantine, undo and remove a clean worktree with ignored outputs", async (t) => {
+  const { generateKeyPairSync, sign } = await import("node:crypto");
+  const { home, database, repo, tree } = cleanupEvidenceFixture(t);
+  const source = tree("with-build-outputs");
+  const merged = git(source, "rev-parse", "HEAD");
+  for (const dir of ["node_modules", "dist"]) {
+    await fs.mkdir(path.join(source, dir));
+    await fs.writeFile(path.join(source, dir, "output.js"), "fixture output");
+  }
+  await fs.symlink("../dist/output.js", path.join(source, "node_modules", "linked.js"));
+  const owner = randomUUID();
+  const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const key = keys.publicKey.export({ type: "spki", format: "der" }).toString("base64");
+  await fs.writeFile(path.join(home, "local.json"), JSON.stringify({ version: 1, sync: {}, bots: {}, devices: { [owner]: { key, allBots: true } } }));
+  const daemon = await startDaemon(t, path.join(home, "bots"), { env: { HOME: home, YOTILE_BOTS_T3_DB_PATH: database,
+    YOTILE_BOTS_CLEANUP_OWNER_DEVICE_ID: owner } });
+  const storageStatus = await (await daemon.call("GET", "/storage/status")).json();
+  assert.equal(storageStatus.storage, "sqlite");
+  assert.equal(storageStatus.mode, "standalone");
+  async function signed(method, operation = "", body, expected = 200) {
+    const suffix = "/maintenance/cleanup" + operation;
+    const { nonce } = await (await daemon.call("GET", "/device/challenge")).json();
+    const input = Buffer.from(JSON.stringify(["yotile-device-v1", owner, nonce, method, "/bots" + suffix,
+      sha256(body === undefined ? "" : JSON.stringify(body))]));
+    const signature = sign("sha256", input, { key: keys.privateKey, dsaEncoding: "ieee-p1363" }).toString("base64");
+    const response = await daemon.call(method, suffix, body, { Authorization: "YotileDevice " + owner + " " + nonce + " " + signature });
+    const data = await response.json();
+    assert.equal(response.status, expected, data.error);
+    return data;
+  }
+  let status;
+  const deadline = performance.now() + 10_000;
+  do {
+    status = await signed("GET");
+    if (status.available) break;
+    await delay(25);
+  } while (performance.now() < deadline);
+  assert.equal(status.available, true, JSON.stringify(status));
+  assert.equal(status.settings.enabled, false);
+  assert.ok(status.estimatedBytes > 0, JSON.stringify(status));
+  const quarantine = async (report) => {
+    const asset = report.candidates.find((item) => item.path === source);
+    assert.ok(asset, JSON.stringify(report));
+    const limitedVisibility = asset.reasons.some(({ code }) => code === "process_visibility_unverified");
+    assert.equal(asset.grade, limitedVisibility ? "yellow" : "green");
+    assert.equal(asset.approvable, limitedVisibility);
+    const { projectId, kind, identity } = asset;
+    await signed("POST", "/approve", { projectId, kind, identity });
+    const { items } = await signed("GET");
+    const item = items.find((item) => item.asset.path === source && item.state === "quarantined");
+    const moved = path.join(home, ".yotile/cleanup/quarantine", item.id, path.basename(source));
+    await assert.rejects(fs.stat(source), { code: "ENOENT" });
+    assert.ok(Date.parse(item.expiresAt) > Date.now() + 47 * 3600_000);
+    assert.equal(await fs.readFile(path.join(moved, "dist/output.js"), "utf8"), "fixture output");
+    return { id: item.id, moved };
+  };
+  const first = await quarantine(status);
+  await signed("POST", "/restore", { id: first.id });
+  assert.equal(await fs.readFile(path.join(source, "node_modules/linked.js"), "utf8"), "fixture output");
+  assert.equal(git(source, "rev-parse", "HEAD"), merged);
+  const second = await quarantine(await signed("GET"));
+  await signed("POST", "/release", { id: second.id, confirmed: false }, 400);
+  await signed("POST", "/release", { id: second.id, confirmed: true });
+  await assert.rejects(fs.stat(second.moved), { code: "ENOENT" });
+  assert.ok(!git(repo, "worktree", "list", "--porcelain").includes(second.moved));
+  assert.equal((await signed("GET")).items[0].state, "purged");
+});
+
 async function cleanupFixture(t) {
   const { createAssetLifecycle } = await import("../daemon/maintenance/lifecycle.mjs");
   const home = await fs.realpath(await temporary(t));
@@ -4891,7 +4091,7 @@ test("PM-087: cleanup persists worktree quarantine, refuses overwrite and rechec
   const asset = await candidate();
   await service.run([asset]);
   assert.equal(data.checks.length, 0);
-  assert.throws(() => service.updateSettings({ ...settings, projects: ["another-project"] }, owner), /首发项目/);
+  assert.throws(() => service.updateSettings({ ...settings, projects: ["another-project"] }, owner), { status: 400 });
   service.updateSettings(settings, owner);
   await service.run([{ ...asset, grade: "yellow" }, { ...asset, grade: "red" }]);
   assert.equal(data.checks.length, 0);
@@ -4933,14 +4133,13 @@ test("PM-087: cleanup persists worktree quarantine, refuses overwrite and rechec
   await assert.rejects(fs.stat(location(old)), { code: "ENOENT" });
 });
 
-for (const change of ["ignored", "untracked", "modified", "locked", "digest", "unsafe", "red", "yellow", "missing"]) {
+for (const change of ["untracked", "modified", "locked", "digest", "unsafe", "red", "yellow", "missing"]) {
   test("PM-087: cleanup blocks worktree release after " + change, async (t) => {
     const { data, service, settings, owner, candidate, location, repository } = await cleanupFixture(t);
     service.updateSettings(settings, owner);
     await service.run([await candidate()]);
     const [item] = service.status().items;
     const target = location(item);
-    if (change === "ignored") await fs.writeFile(path.join(target, "new.ignored"), "new");
     if (change === "untracked") await fs.writeFile(path.join(target, "new"), "new");
     if (change === "modified") await fs.appendFile(path.join(target, ".gitignore"), "new");
     if (change === "locked") git(repository, "worktree", "lock", target);

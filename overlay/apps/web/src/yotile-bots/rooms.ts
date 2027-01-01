@@ -492,7 +492,7 @@ export function shouldWatcherHandleLane(input: {
 
 /**
  * On room-open reconciliation, local lanes can be recovered immediately while remote lanes
- * wait REMOTE_RECONCILE_GRACE_MS so the host machine can write & Git-sync first.
+ * wait REMOTE_RECONCILE_GRACE_MS so the host machine can publish the reply first.
  */
 export function shouldReconcileLane(input: {
   localEnvironmentId: string | null | undefined;

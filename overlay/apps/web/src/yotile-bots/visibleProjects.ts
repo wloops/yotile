@@ -35,6 +35,7 @@ interface ProjectList {
     state: string;
     lastSyncAt: string | null;
     paused?: boolean;
+    degraded?: boolean;
     conflict?: boolean | { file: string; reason: string } | null;
   };
 }

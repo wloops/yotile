@@ -5,7 +5,7 @@ Before changing daemon HTTP guards, Git conflict merging, memory retrieval or co
 ## Architecture invariants
 
 - **Memory V1.** Projects own their identity, memory, decisions, and working state. Store and read private Bot memory and project material according to ownership. Enforce project permissions on the server. Deliver core, project, working-state, recalled, and runtime context incrementally per turn and acknowledge only after actual delivery. Keep Yotile project UUIDs distinct from native T3 project IDs.
-- **SQLite Hub and Agent.** The Hub owns authoritative data and runs controlled schedules. Agents forward writes, refresh projections through SSE or polling, and observe native receipts on the execution host. Agents are read-only offline. Controlled writes fail closed. Keep local paths, credentials, and runtime state on their host. Write SQLite through the controlled HTTP API or governance CLI. The file tree serves as a runtime projection or compatibility mirror. Legacy file mode syncs text memory through Git.
+- **SQLite storage.** Fresh installs run in standalone mode. The Hub owns authoritative data and runs controlled schedules. Agents forward writes, refresh projections through SSE or polling, and observe native receipts on the execution host. Agents are read-only offline. Controlled writes fail closed. Keep local paths, credentials, and runtime state on their host. Write SQLite through the controlled HTTP API or governance CLI. The UTF-8 file tree under `~/.yotile/bots/` serves as a runtime projection or compatibility mirror. Hubs can publish optional one-way Git snapshots for disaster recovery.
 - **Native Bot conversations.** Use ordinary native conversations. Group the header selector by device and identify each device's main chat. Every thread has three project-focus states: automatic, no project, or a specific project. Connected, authorized remote threads can change focus. A project card starts an ordinary thread locked to that project. Manage project materials and membership in Projects.
 - **Controlled automation.** Routines and external feedback pipelines use their designated entry points. The SQLite kernel uses schedule slots, authorization fingerprints, and receipts to prevent duplicate dispatch. Recheck authorization before dispatch and external writes. Freeze for review if authorization changes or a receipt cannot be verified. The project delivery settings UI edits only the tracker binding. Fixes and releases require separate approvals. Manage delivery policies and register delivery runs through the governance CLI. Those runs are excluded from the Engine and Bot Routines pages.
 
@@ -26,15 +26,14 @@ Run from the repository root unless specified. Use Node 24 or 26 for daemon and 
 
 | Change | Required command |
 | --- | --- |
-| Daemon HTTP or Git sync | `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false node --test scripts/smoke-daemon.mjs` |
-| Project Git sync | `node --test scripts/smoke-sync-projects.mjs` |
+| Daemon HTTP | `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false node --test scripts/smoke-daemon.mjs` |
 | SQLite, Hub, session focus, or context | `node --test scripts/test-storage-v2.mjs scripts/test-hub-v2.mjs scripts/smoke-context-v1.mjs` and the daemon smoke test |
 | Memory V1 reads, writes, migration, or consolidation | `node --test scripts/smoke-memory-v1.mjs` and the daemon smoke test |
 | Controlled kernel, schedules, feedback, or delivery | `node --test scripts/test-kernel-v2.mjs scripts/routines.test.mjs scripts/pipelines.test.mjs scripts/test-delivery-v1.mjs` |
 | Local disk inspection | `node --test scripts/test-disk-check.mjs` |
 | Frontend or upstream integration | `node export.mjs && node setup.mjs`, then inspect the patch diff |
 
-- Temporary Git repositories in daemon smoke tests inherit Git configuration. Keep the process-local `core.autocrlf=false` override above so line endings match text assertions. Project sync smoke tests isolate this setting internally.
+- Temporary Git repositories in daemon smoke tests inherit Git configuration. Keep the process-local `core.autocrlf=false` override above so line endings match text assertions.
 - Run `node setup.mjs` in an isolated fresh checkout to install the overlay and frontend dependencies. Export before rerunning setup, which applies the exported overlay, type-checks, and builds. Desktop watches the loaded build directory. Use a separate verification checkout to avoid reloading a live frontend.
 - For session navigation, focus, or home page protections, run `pnpm exec vp test run --project unit src/yotile-bots src/components/Sidebar.logic.test.ts` and `pnpm exec vp test run --project browser src/yotile-bots` from t3code/apps/web. Browser tests require Playwright Chromium.
 

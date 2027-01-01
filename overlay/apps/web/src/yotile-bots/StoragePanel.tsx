@@ -3,7 +3,7 @@ import { ChevronDown, Copy, Plus } from "lucide-react";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "~/components/ui/dialog";
 import { EngineConfirmation } from "./EnginePipelines";
-import { BotRequestError, messageOf, request } from "./client";
+import { messageOf, request } from "./client";
 import { Confirm, ReadStatus, useManagementAction } from "./ManagementPanels";
 import { SettingsDisclosure } from "./SettingsDisclosure";
 import { changedLines } from "./revisionDiff";
@@ -74,7 +74,6 @@ function useStorageData<T>(path: string | null, version: number, poll?: number) 
     path: string;
     data?: T;
     error?: string;
-    unsupported?: boolean;
   }>();
   useEffect(() => {
     if (!path) return;
@@ -91,7 +90,6 @@ function useStorageData<T>(path: string | null, version: number, poll?: number) 
             setState({
               path,
               error: messageOf(error),
-              unsupported: error instanceof BotRequestError && error.status === 404,
             });
         },
       );
@@ -206,7 +204,7 @@ function DeviceTable({
   );
 }
 
-export function StoragePanel({ openLegacy }: { openLegacy: () => void }) {
+export function StoragePanel() {
   const { text } = useYotileText();
   const counts = [
     ["active_bots", text("Active Bots", "活跃助手")],
@@ -254,12 +252,6 @@ export function StoragePanel({ openLegacy }: { openLegacy: () => void }) {
     await request(path, "POST", { ...body, confirmed: true }, timeout);
     refresh();
   }
-  if (overview?.unsupported)
-    return (
-      <Button variant="outline" onClick={openLegacy}>
-        {text("Open File Sync Settings", "打开文件同步设置")}
-      </Button>
-    );
   if (!data) return <ReadStatus error={overview?.error ?? ""} reload={refresh} />;
   const activeDevices = devices?.data?.devices.filter((device) => device.revoked_at == null) ?? [];
   const revokedDevices = devices?.data?.devices.filter((device) => device.revoked_at != null) ?? [];
@@ -310,9 +302,6 @@ export function StoragePanel({ openLegacy }: { openLegacy: () => void }) {
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="outline" onClick={refresh}>
               {text("Refresh Status", "刷新状态")}
-            </Button>
-            <Button size="sm" variant="outline" onClick={openLegacy}>
-              {text("Legacy Git Sync", "旧版 Git 同步")}
             </Button>
           </div>
         </div>

@@ -23,7 +23,7 @@ import type {
   CleanupSettings,
   CleanupStatus,
 } from "./diskSafetyClient";
-import { canApproveCleanup, cleanupReasonLabel } from "./diskSafetyPresentation";
+import { canApproveCleanup, cleanupIssueLabel, cleanupReasonLabel } from "./diskSafetyPresentation";
 import { refreshCleanupStatus, runCleanupActions, useCleanupStatus } from "./diskSafetyStatus";
 import { cardClass } from "./ManagementPanels";
 import { pickLocale, useYotileText } from "./i18n";
@@ -118,7 +118,7 @@ function CleanupOptions({
           >
             <span className="min-w-0 wrap-anywhere">
               {project.path}
-              {!project.eligible && text("(unavailable in this release)", "（首发暂未开放）")}
+              {!project.eligible && text(" (unavailable)", "（不可用）")}
             </span>
             <Switch
               size="sm"
@@ -215,11 +215,12 @@ export function DiskSafetySettings({
 
   const [releaseTarget, setReleaseTarget] = useState<{ host: string; id: string }>();
   const disabled = busy || !status?.canManageHost;
-  const candidates =
-    status?.candidates.filter(
+  const candidates = (status?.candidates ?? [])
+    .filter(
       (candidate) =>
-        candidate.grade !== "red" && !candidate.reasons.some((reason) => reason.grade === "red"),
-    ) ?? [];
+        candidate.grade !== "red" && !candidate.reasons.some(({ grade }) => grade === "red"),
+    )
+    .sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1) || a.path.localeCompare(b.path));
   const checked = candidates.filter(
     (candidate) =>
       canApproveCleanup(candidate) &&
@@ -227,6 +228,7 @@ export function DiskSafetySettings({
       candidate.path === candidate.identity.path &&
       selected.has(candidateKey(candidate)),
   );
+  const selectedBytes = checked.reduce((total, { bytes }) => total + (bytes ?? 0), 0);
   const release =
     status && status.host === releaseTarget?.host
       ? status.items.find(
@@ -359,7 +361,7 @@ export function DiskSafetySettings({
           )}
           {status.canManageHost && !status.available && (
             <p role="status" className="text-sm">
-              {text("Read-only. Cleanup actions are paused.", "当前仅供查看，资产操作已暂停。")}
+              {text("Waiting for local cleanup evidence.", "正在等待本机清理证据。")}
             </p>
           )}
           {status.issues.length > 0 && (
@@ -369,7 +371,7 @@ export function DiskSafetySettings({
             >
               {status.issues.map((issue, index) => (
                 <li key={index} className="wrap-anywhere">
-                  {issue}
+                  {cleanupIssueLabel(issue)}
                 </li>
               ))}
             </ul>
@@ -383,8 +385,8 @@ export function DiskSafetySettings({
             <h3 className="text-sm font-medium">{text("Cleanup Review", "清理审核")}</h3>
             <p className="text-xs text-muted-foreground">
               {text(
-                `Verified items could free ${diskSize(status.estimatedBytes)}. Quarantined items use disk space until permanently removed.`,
-                `严格绿灯预计可释放 ${diskSize(status.estimatedBytes)}。移入同盘回收区后，空间在释放时才回收。`,
+                `Selectable items could free ${diskSize(status.estimatedBytes)}. Quarantined items use disk space until permanently removed.`,
+                `可选项目预计可释放 ${diskSize(status.estimatedBytes)}。移入同盘回收区后，空间在释放时才回收。`,
               )}
             </p>
             <details className="text-xs text-muted-foreground">
@@ -393,8 +395,8 @@ export function DiskSafetySettings({
               </summary>
               <p className="text-xs text-muted-foreground">
                 {text(
-                  "Items with uncommitted or unmerged changes, open threads, unknown ownership, or Git reverse dependencies are protected. The authoritative SQLite database and remote read-only snapshots are permanently protected.",
-                  "未提交、未合并、未结单、归属不明或存在 Git 反向依赖的资产受红线保护。SQLite 权威主库与远端只读快照受永久保护。",
+                  "Uncommitted or untracked work, active processes or threads, registered project roots, and live Git dependencies are protected. The authoritative SQLite database and remote read-only snapshots are permanently protected.",
+                  "未提交或未跟踪的改动、运行中的进程或线程、注册项目根目录，以及仍被 Git 引用的资产均受保护。SQLite 权威主库与远端只读快照受永久保护。",
                 )}
               </p>
             </details>
@@ -439,42 +441,57 @@ export function DiskSafetySettings({
                         .join(text(", ", "、"))}
                     </p>
                   )}
-                  {candidate.grade === "yellow" &&
-                    (approvable ? (
-                      <label className="flex items-start gap-2">
-                        <input
-                          type="checkbox"
-                          aria-label={text("Approve ", "批复 ") + candidate.path}
-                          checked={selected.has(key)}
-                          disabled={disabled || !status.available}
-                          onChange={(event) => {
-                            const checked = event.currentTarget.checked;
-                            setSelected(
-                              (previous) =>
-                                new Set(
-                                  checked
-                                    ? [...previous, key]
-                                    : [...previous].filter((id) => id !== key),
-                                ),
+                  {approvable ? (
+                    <label className="flex items-start gap-2">
+                      <input
+                        type="checkbox"
+                        aria-label={text("Approve ", "批复 ") + candidate.path}
+                        checked={selected.has(key)}
+                        disabled={disabled || !status.available}
+                        onChange={(event) => {
+                          const checked = event.currentTarget.checked;
+                          const overlaps = new Set(
+                            candidates
+                              .filter(
+                                ({ path }) =>
+                                  path === candidate.path ||
+                                  path.startsWith(candidate.path + "/") ||
+                                  candidate.path.startsWith(path + "/"),
+                              )
+                              .map(candidateKey),
+                          );
+                          setSelected((previous) => {
+                            const next = new Set(
+                              [...previous].filter((id) =>
+                                checked ? !overlaps.has(id) : id !== key,
+                              ),
                             );
-                          }}
-                        />
-                        {text(
-                          "Select to approve moving this item to quarantine",
-                          "勾选此项以批准移入回收区",
-                        )}
-                      </label>
-                    ) : (
-                      <p>
-                        {text("Current safety checks block approval.", "当前安全条件阻断批复。")}
-                      </p>
-                    ))}
+                            if (checked) next.add(key);
+                            return next;
+                          });
+                        }}
+                      />
+                      {text(
+                        "Select to approve moving this item to quarantine",
+                        "勾选此项以批准移入回收区",
+                      )}
+                    </label>
+                  ) : (
+                    <p>{text("Current safety checks block approval.", "当前安全条件阻断批复。")}</p>
+                  )}
                   <CandidateDetails candidate={candidate} />
                 </div>
               );
             })}
             {(candidates.some(canApproveCleanup) || progress) && (
               <div className="flex flex-wrap items-center justify-end gap-2">
+                {checked.length > 0 && (
+                  <span className="text-xs">
+                    {text("Selected reclaimable space · ", "所选项目预计可释放 · ")}
+                    {diskSize(selectedBytes)}
+                    {checked.some(({ bytes }) => bytes === null) && text(" + unknown", " + 未知")}
+                  </span>
+                )}
                 <Button
                   size="sm"
                   disabled={disabled || !status.available || checked.length === 0}

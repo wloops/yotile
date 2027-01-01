@@ -16,7 +16,7 @@ const identity = Schema.Struct({
 });
 const asset = {
   kind,
-  projectId: Schema.String,
+  projectId: Schema.NullOr(Schema.String),
   path: Schema.String,
   identity,
 };

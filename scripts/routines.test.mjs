@@ -1,3 +1,4 @@
+import { importFromTree } from "../daemon/storage/migration.mjs";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
@@ -77,8 +78,8 @@ function sqlite(f) {
   const db = new DatabaseSync(file);
   db.exec("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, archived_at TEXT, deleted_at TEXT);" +
     "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);" +
-    "CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, run_id TEXT, status TEXT);" +
-    "CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, run_id TEXT, payload_json TEXT, type TEXT, ordinal INTEGER);");
+    "CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, run_id TEXT, status TEXT, payload_json TEXT, ordinal INTEGER);" +
+    "CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, run_id TEXT, payload_json TEXT, type TEXT, ordinal INTEGER, status TEXT);");
   return { db, file };
 }
 
@@ -339,9 +340,9 @@ test("T3 uses exact workspaces, CLI receipts, true completion and guarded reuse"
   assert.equal(calls[1][0].includes("reasoningEffort=medium"), true);
   assert.equal(calls[1][1], "runtime prompt");
   assert.equal(runner.outcome(receipt), null);
-  db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?)").run(receipt.threadId, receipt.runId, "completed");
+  db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?)").run(receipt.threadId, receipt.runId, "completed", "{}", 1);
   db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, NULL, '{}')").run(receipt.threadId, "bot-project");
-  db.prepare("INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?, ?)").run(receipt.threadId, receipt.runId, '{"text":"完成", "phase":"final"}', "assistant_message", 1);
+  db.prepare("INSERT INTO orchestration_v2_projection_turn_items (thread_id, run_id, payload_json, type, ordinal) VALUES (?, ?, ?, ?, ?)").run(receipt.threadId, receipt.runId, '{"text":"完成", "phase":"final"}', "assistant_message", 1);
   assert.deepEqual(runner.outcome(receipt), { status: "succeeded", summary: "完成" });
   await deliver(receipt);
   assert.deepEqual(calls.slice(-3).map(([args]) => args[1]), ["show", "configure", "send"]);
@@ -352,6 +353,11 @@ test("T3 uses exact workspaces, CLI receipts, true completion and guarded reuse"
 });
 
 async function startDaemon(t, f, extras = {}) {
+  const filename = path.join(path.dirname(f.root), "yotile.db");
+  if (!fs.existsSync(filename)) {
+    const repo = new Repository(new SQLiteAdapter(filename));
+    try { importFromTree(repo, f.root); } finally { repo.close(); }
+  }
   const child = spawn(process.execPath, [path.resolve(import.meta.dirname, "../daemon/yotile-bot-daemon.mjs")], {
     env: { ...process.env, HOME: f.home, YOTILE_BOTS_DIR: f.root, YOTILE_BOTS_PORT: "0",
       YOTILE_BOTS_LOCAL_STATE: path.join(f.home, "local.json"), YOTILE_BOTS_PIPELINES_CONFIG: path.join(f.home, "pipelines.json"),
@@ -436,8 +442,9 @@ test("HTTP routines require signed scope or the matching Bearer, and do not expo
   assert.equal((await signed("DELETE", item)).status, 409);
   await until(async () => (await read()).activeThreadId);
   assert.match(fs.readFileSync(fakeLog, "utf8"), /受控项目资料卡/);
-  db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?)").run("thread-fixture", "t3-run", "completed");
-  db.prepare("INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?, ?)").run("thread-fixture", "t3-run", '{"text":"完成", "phase":"final"}', "assistant_message", 1);
+  db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, NULL, ?)").run("thread-fixture", "fixture-project", "{}");
+  db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?)").run("thread-fixture", "t3-run", "completed", "{}", 1);
+  db.prepare("INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?, ?, ?)").run("thread-fixture", "t3-run", '{"text":"完成", "phase":"final"}', "assistant_message", 1, "completed");
   // Restart the isolated daemon. The receipt remains owned by this routine until T3 completes.
   await close();
   const second = await startDaemon(t, f, { YOTILE_BOTS_PROJECT_TOKENS: JSON.stringify({ [bot]: token }),
@@ -487,32 +494,4 @@ test("keeps twenty runs and records an ambiguous dispatch without retrying it", 
   assert.match(read().stateError, /回执待核对/);
   assert.throws(() => control.run(bot, id, {}), { status: 409 });
   assert.equal(submissions, 22);
-});
-
-test("Git sync copies routine definitions to a peer without local run or trigger state", async (t) => {
-  const f = fixture(t);
-  const remote = path.join(f.home, "remote.git");
-  execFileSync("git", ["init", "--bare", "-q", remote]);
-  f.local.sync.remote = remote;
-  json(path.join(f.home, "local.json"), f.local);
-  const daemon = await startDaemon(t, f);
-  const signed = await pair(daemon.call);
-  const endpoint = "/bots/" + bot + "/routines";
-  fs.writeFileSync(path.join(f.modules, "local.mjs"), 'export const check = () => ({ trigger: false, state: "local-only" });');
-  const response = await signed("POST", endpoint, { ...base, precheck: { module: "local.mjs" } });
-  assert.equal(response.status, 201);
-  const routine = await response.json();
-  assert.equal((await signed("POST", endpoint + "/" + routine.id + "/run")).status, 202);
-  await until(async () => (await (await signed("GET", endpoint)).json()).routines[0].lastRun);
-  assert.match(fs.readFileSync(f.stateFile, "utf8"), /local-only/);
-  const synced = await signed("POST", "/bots/sync");
-  assert.equal(synced.status, 200);
-  const sync = await synced.json();
-  assert.equal(sync.state, "idle", sync.lastError);
-  const peer = path.join(f.home, "peer");
-  const branch = execFileSync("git", ["-C", f.root, "branch", "--show-current"], { encoding: "utf8" }).trim();
-  execFileSync("git", ["clone", "-q", "--branch", branch, remote, peer]);
-  assert.deepEqual(readRoutines(path.join(peer, bot)), [routine]);
-  const files = execFileSync("git", ["-C", peer, "ls-files"], { encoding: "utf8" });
-  assert.doesNotMatch(files, /state\.json|routine-triggers|local\.json/);
 });

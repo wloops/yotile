@@ -66,6 +66,10 @@ test("Hub and Agent authenticate, mirror writes and events, fail closed offline 
   assert.equal(noIdentity.body.instructions, "");
   assert.equal((await call(agent.url, "GET", "/bots")).body.bots[0].latestLearned, undefined);
   const localAgent = await pair(agent.url);
+  await localAgent("POST", "/bots/sync", { confirmed: false }, 403);
+  assert.equal((await localAgent("POST", "/bots/sync", { confirmed: true })).mode, "agent");
+  assert.equal(success(await call(agent.url, "GET", "/bots/sync")).degraded, false);
+  await localAgent("PUT", "/bots/sync", { remote: "obsolete" }, 405);
   await localAgent("PUT", "/bots/" + owner.id + "/file?path=ordinary.tmp", { content: "retained file" });
   assert.equal((await localAgent("GET", "/bots/" + owner.id + "/file?path=ordinary.tmp")).content, "retained file");
   await localAgent("PUT", "/bots/" + owner.id + "/file?path=.yotile-temp", { content: "blocked" }, 400);
@@ -557,7 +561,7 @@ test("storage operator snapshots, revokes, pages and rolls back through an Agent
   assert.equal(initialOverview.counts.active_bots, 1);
   assert.equal(initialOverview.counts.bots, 2);
   await sign("POST", "/bots/storage/snapshot", { confirmed: false }, 403);
-  const follower = await start(fixture, "follower", "snapshot-follower", { YOTILE_BOTS_SNAPSHOT_REMOTE: remoteGit });
+  const follower = await start(fixture, "follower", "snapshot-follower", { YOTILE_BOTS_STORAGE: "sqlite", YOTILE_BOTS_SNAPSHOT_REMOTE: remoteGit });
   const follow = await pair(follower.url);
   assert.equal((await follow("POST", "/bots/storage/snapshot", { confirmed: true })).snapshot.commit, snapshot.snapshot.commit);
 

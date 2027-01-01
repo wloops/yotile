@@ -18,8 +18,8 @@ Yotile 为 T3 Code Desktop 增加「Bots」侧栏。每个 Bot 拥有独立目�
 
 - **持久化 AI Bot。** 每个 Bot 有独立家目录及指令。`MEMORY.md` 分为 `Pinned` 和 `Learned`，`STATE.md` 记录当前工作，日记和人物资料补充上下文。Memory Sleep 整理 Learned 和归档，保留置顶条目。[记忆 API](docs/memory-v1-api.md)
 - **多 Bot 协作群聊。** 用 `@` 点名接力，可选「智能安静」「仅点名触发」或「统筹分派」。可跳转至 Bot 的原生线程审批工具操作，再返回群聊，也可将群内结论沉淀到 Bot 记忆。接力设有轮数上限。
-- **独立项目与会话焦点。** 项目有独立记忆和成员权限。SQLite 模式按设备分组显示会话，可将符合条件的线程设为「自动」「不关联项目」或指定项目。同步 Git 数据时，各设备可按 Git remote 或项目名匹配本地仓库。[会话焦点与存储](docs/thread-focus-and-storage.md)
-- **本地优先与多设备同步。** SQLite 支持单机运行，也可配对设备到权威 Hub。Agent 保留本地投影，离线可读。文件模式可通过 GitHub 私有仓库或自建 Git 同步文本数据。[SQLite 与 Hub 运维](docs/storage-v2.md)
+- **独立项目与会话焦点。** 项目有独立记忆和成员权限。会话按设备分组显示会话，可将符合条件的线程设为「自动」「不关联项目」或指定项目。各设备可按 Git remote 或项目名匹配本地仓库。[会话焦点与存储](docs/thread-focus-and-storage.md)
+- **本地优先与多设备同步。** SQLite 默认单机运行，并在 `~/.yotile/bots/` 生成 UTF-8 文件，供外部工具和编辑器读取。Agent 配对到权威 Hub 后实时同步，离线可读。Hub 可选用单向 Git 只读快照进行灾备。[SQLite 与 Hub 运维](docs/storage-v2.md)
 - **受控自动化与交付。** Routines 在明确授权下调度 Bot。项目可绑定 GitHub Issues 交付跟踪器。修复和发布分别审批，调度器在派发和外部写入前复核授权。[受控定时](docs/routines.md) · [交付](docs/proposals/004-controlled-feedback-and-delivery-pipelines.md)
 - **V3.1 磁盘安全。** 只读诊断报告工作树、缓存及恢复条件的证据。隔离区账本支持 48 小时复核窗口与所有者控制。生产环境暂缓移入、恢复和释放资产。[本机巡检](docs/maintenance.md)
 - **互动头像。** 可选择毛绒或 Bloub 贴纸材质。空闲头像会对悬停作出反应，视线随鼠标移动。
@@ -31,9 +31,10 @@ Yotile 为 T3 Code Desktop 增加「Bots」侧栏。每个 Bot 拥有独立目�
 flowchart LR
     Desktop["Desktop 与 Yotile 覆盖层"] --> Runtime["原生线程与工具审批"]
     Desktop -->|回环连接| Daemon["本地 Yotile daemon"]
-    Daemon --> Store["SQLite 或 Bot 文件"]
+    Daemon --> Store["本地 SQLite"]
     Daemon -->|SQLite Agent| Hub["可选 Hub"]
-    Store -->|文件模式| Git["可选 Git 私有仓库"]
+    Store --> Files["UTF-8 文件投影"]
+    Hub -->|单向备份| Git["可选 Git 只读快照"]
 ```
 
 ## 截图
@@ -74,7 +75,7 @@ node scripts/install-bot-daemon.mjs status
 
 Windows 暂不支持安装 daemon 服务。在 macOS 和 Linux 上，可用 `node daemon/yotile-bot-daemon.mjs` 前台运行。安装脚本还支持 `start`、`stop` 和 `--uninstall`。卸载移除服务注册，保留 Bot 数据和原生会话。移动检出目录或更换 Node 可执行文件后，请重新运行安装脚本。
 
-daemon 默认监听 `127.0.0.1:28426`。可用 `YOTILE_BOTS_DIR` 设置 Bot 数据目录。若用 `YOTILE_BOTS_PORT` 改端口，前端构建和 daemon 或服务安装脚本需使用相同的值。标准安装使用文件存储。启用 SQLite 或 Hub 时，请按存储指南配置 daemon 的运行环境。[存储配置](docs/storage-v2.md) · [安全说明](SECURITY.md)
+daemon 默认监听 `127.0.0.1:28426`。可用 `YOTILE_BOTS_DIR` 设置 Bot 数据目录。若用 `YOTILE_BOTS_PORT` 改端口，前端构建和 daemon 或服务安装脚本需使用相同的值。全新安装会自动创建 `~/.yotile/yotile.db`。已有 Bot 文件树时，请按存储指南完成迁移后再启动新版 daemon。[存储配置](docs/storage-v2.md) · [安全说明](SECURITY.md)
 
 ## 贡献
 

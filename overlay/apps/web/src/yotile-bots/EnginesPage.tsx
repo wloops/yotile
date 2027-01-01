@@ -1,11 +1,10 @@
 import { Database, HardDrive, LayoutGrid, RefreshCw, Workflow } from "lucide-react";
-import { useState } from "react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { Tabs } from "@base-ui/react/tabs";
 import { Button } from "~/components/ui/button";
 import { SidebarInset } from "~/components/ui/sidebar";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
-import { getSyncStatus, useBots, type SyncStatus } from "./client";
+import { useBots } from "./client";
 import { KernelFreezes, useKernelFreezes } from "./KernelFreezes";
 import { DiskCheckCard } from "./DiskCheckCard";
 import { refreshCleanupStatus } from "./diskSafetyStatus";
@@ -13,7 +12,6 @@ import { EngineLoadNotice, PipelineSection, useEnginesStatus } from "./EnginePip
 import { MemorySleepCard } from "./MemorySleepCard";
 import { RoutineOverviewSection } from "./AgentRoutines";
 import { StoragePanel } from "./StoragePanel";
-import { SyncDialog } from "./SyncDialog";
 import { useYotileText } from "./i18n";
 
 export function systemSettingsSearch(search: Record<string, unknown>) {
@@ -26,8 +24,6 @@ export function EnginesPage() {
   const search = useSearch({ strict: false });
   const navigate = useNavigate();
   const wide = useMediaQuery("sm");
-  const [legacyOpen, setLegacyOpen] = useState(false);
-  const [legacyStatus, setLegacyStatus] = useState<SyncStatus | null>(null);
   const tab = systemSettingsSearch(search).tab ?? "overview";
   const tabs = [
     [
@@ -172,7 +168,7 @@ export function EnginesPage() {
                 )}
               </Tabs.Panel>
               <Tabs.Panel value="storage">
-                <StoragePanel openLegacy={() => setLegacyOpen(true)} />
+                <StoragePanel />
               </Tabs.Panel>
               <Tabs.Panel value="pipelines" key={"pipelines-" + identity}>
                 {data && <PipelineSection status={status} />}
@@ -181,13 +177,6 @@ export function EnginesPage() {
           </div>
         </div>
       </Tabs.Root>
-      <SyncDialog
-        open={legacyOpen}
-        onOpenChange={setLegacyOpen}
-        readStatus={getSyncStatus}
-        status={legacyStatus}
-        onStatusChange={setLegacyStatus}
-      />
     </SidebarInset>
   );
 }

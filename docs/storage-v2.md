@@ -1,8 +1,10 @@
 # SQLite 存储与 Hub 运维
 
-Node 24 或 26 运行 daemon。SQLite 模式需设置 `YOTILE_BOTS_STORAGE=sqlite`。默认数据库为 `~/.yotile/yotile.db`，运行时投影目录由 `YOTILE_BOTS_DIR` 指定，默认为 `~/.yotile/bots`。过渡期默认物化兼容镜像。设置 `YOTILE_BOTS_COMPAT_MIRROR=0` 可在新投影目录仅保留运行时文件。用 HTTP 或治理 CLI 写入权威数据。SQLite 事务保存 Bot、房间与项目文档以及写入所涉及的主机绑定；原有本机状态文件继续供旧工具使用。
+Node 24 或 26 运行 daemon。SQLite 是唯一的存储引擎。新安装默认以 `standalone` 启动，无需额外环境变量。数据库默认为 Bot 目录旁的 `yotile.db`，可用 `YOTILE_BOTS_DB_PATH` 覆盖。运行时投影目录由 `YOTILE_BOTS_DIR` 指定，默认为 `~/.yotile/bots`。默认物化 UTF-8 兼容镜像供工具和编辑器读取。旧服务配置中的 `YOTILE_BOTS_STORAGE=sqlite` 可继续保留，存储引擎始终为 SQLite。使用自定义投影目录的现有安装可通过 `YOTILE_BOTS_DB_PATH` 继续打开原数据库。设置 `YOTILE_BOTS_COMPAT_MIRROR=0` 可在新投影目录仅保留运行时文件。用 HTTP 或治理 CLI 写入权威数据。SQLite 事务保存 Bot、房间与项目文档以及写入所涉及的主机绑定；原有本机状态文件继续供旧工具使用。
 
 ## 迁移
+
+已使用 SQLite 的安装可直接重启。已有 Bot 文件树的安装需先完成核验迁移。
 
 1. 在权威主机上运行 `node scripts/migrate-v2-sqlite.mjs --rehearsal --bots-dir ~/.yotile/bots`。核对两个副本、文件哈希、JSONL 记录以及二进制计数。若 Room 附件保存在自定义位置，用 `--media-dir` 指定旧目录。
 2. 在维护窗口停止旧 daemon 与其他写入者，再运行 `node scripts/migrate-v2-sqlite.mjs --execute`。工具把完整 Yotile 目录及现有反馈流水线状态复制至 `~/.yotile-v2-migration-backups/`，核验成功后才发布新数据库。可用 `--db-path` 指定新的目标文件。

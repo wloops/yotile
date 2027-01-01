@@ -399,7 +399,7 @@ describe("room mention and sentinel parsing", () => {
       }),
     ).toBe(true);
 
-    // Remote lane waits 15s grace so host machine can write & Git-sync first
+    // Remote lane waits 15s grace so host machine can publish the reply first
     expect(
       shouldReconcileLane({
         localEnvironmentId: "env-fedora",

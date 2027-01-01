@@ -18,8 +18,8 @@ Yotile adds a **Bots** sidebar to T3 Code Desktop. Give each Bot a home, keep it
 
 - **Persistent AI Bots.** Each Bot has an isolated home directory with instructions and layered memory: `MEMORY.md` separates `Pinned` from `Learned`, `STATE.md` holds current work, and daily notes and people profiles add context. Memory Sleep consolidates learned entries and archives while preserving pinned entries. [Memory API](docs/memory-v1-api.md)
 - **Multi-Bot rooms.** Use `@mentions` for handoffs and choose smart quiet, mention-only, or orchestrator mode. Jump to a Bot's native thread for tool approval, return to the room, and distill conclusions into Bot memory. A round limit stops handoff loops.
-- **Independent projects and thread focus.** Projects have their own memory and member permissions. In SQLite mode, switch between device-grouped sessions and set an eligible thread's focus to automatic, no project, or a specific project. When syncing Git-backed data, devices can match local repositories by Git remote or project name. [Thread focus and storage](docs/thread-focus-and-storage.md)
-- **Local-first storage and multi-device sync.** Use SQLite on one machine or pair devices with an authoritative Hub. Agents keep a local projection and provide read-only access offline. File mode can sync text data through a private GitHub repository or self-hosted Git. [SQLite and Hub operations](docs/storage-v2.md)
+- **Independent projects and thread focus.** Projects have their own memory and member permissions. Switch between device-grouped sessions and set an eligible thread's focus to automatic, no project, or a specific project. Devices can match local repositories by Git remote or project name. [Thread focus and storage](docs/thread-focus-and-storage.md)
+- **Local-first storage and multi-device sync.** SQLite starts in standalone mode and materializes UTF-8 files under `~/.yotile/bots/` for external tools and editors. Pair Agents with an authoritative Hub for live sync and read-only access offline. A Hub can publish optional read-only Git snapshots for disaster recovery. [SQLite and Hub operations](docs/storage-v2.md)
 - **Controlled automation and delivery.** Routines schedule Bot work under explicit authorization. Projects can bind a GitHub Issues delivery tracker. Fix and release approvals are separate, and the scheduler rechecks authorization before dispatch or external writes. [Routines](docs/routines.md) · [Delivery](docs/proposals/004-controlled-feedback-and-delivery-pipelines.md)
 - **V3.1 disk safety.** Read-only diagnostics report evidence about worktrees, caches, and recovery readiness. The quarantine ledger supports a 48-hour review window and Owner controls. Production asset moves, restores, and releases are currently paused. [Maintenance](docs/maintenance.md)
 - **Interactive avatars.** Choose felt plush or Bloub sticker materials. Idle avatars react to hover and follow the pointer with their eyes.
@@ -31,9 +31,10 @@ Yotile adds a **Bots** sidebar to T3 Code Desktop. Give each Bot a home, keep it
 flowchart LR
     Desktop["Desktop + Yotile overlay"] --> Runtime["Native threads and approvals"]
     Desktop -->|loopback| Daemon["Local Yotile daemon"]
-    Daemon --> Store["SQLite or Bot files"]
+    Daemon --> Store["Local SQLite"]
     Daemon -->|SQLite Agent| Hub["Optional Hub"]
-    Store -->|file mode| Git["Optional private Git remote"]
+    Store --> Files["UTF-8 projection"]
+    Hub -->|one-way backup| Git["Optional read-only Git snapshot"]
 ```
 
 ## Screenshots
@@ -74,7 +75,7 @@ node scripts/install-bot-daemon.mjs status
 
 Windows daemon service installation is not yet supported. On macOS and Linux, you can run the daemon in the foreground with `node daemon/yotile-bot-daemon.mjs`. The installer also accepts `start`, `stop`, and `--uninstall`. Uninstall removes the service registration and retains Bot data and native conversations. Re-run installation after moving the checkout or replacing the Node executable.
 
-The daemon listens on `127.0.0.1:28426`. Use `YOTILE_BOTS_DIR` to set the Bot data directory. If you set `YOTILE_BOTS_PORT`, use the same value for the frontend build and daemon or service installer. A standard installation uses file storage. For SQLite or Hub operation, follow the storage guide to configure the daemon's runtime environment. [Storage setup](docs/storage-v2.md) · [Security](SECURITY.md)
+The daemon listens on `127.0.0.1:28426`. Use `YOTILE_BOTS_DIR` to set the Bot data directory. If you set `YOTILE_BOTS_PORT`, use the same value for the frontend build and daemon or service installer. A fresh installation creates `~/.yotile/yotile.db` automatically. If you have an existing Bot file tree, follow the storage guide to migrate it before starting the new daemon. [Storage setup](docs/storage-v2.md) · [Security](SECURITY.md)
 
 ## Contributing
 

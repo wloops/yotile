@@ -81,7 +81,6 @@ import { useBindBot } from "./native";
 import { CreateBot } from "./CreateBot";
 import { DeleteBotDialog } from "./DeleteBotDialog";
 import { SharedMemoryDialog } from "./SharedMemoryDialog";
-import { SyncDialog } from "./SyncDialog";
 import { SidebarUnifiedSearchResults, UnifiedSearchDialog } from "./UnifiedSearchDialog";
 import { activityDotStyles, Avatar, type BotStatusKind, botStatusStyles } from "./BotIdentity";
 import { RoomAvatar } from "./RoomAvatar";
@@ -604,9 +603,7 @@ export function YotileBotsSidebarSection({ searchQuery = "" }: { searchQuery?: s
   const navigate = useNavigate();
   const sidebarRoute = useParams({ strict: false });
   const openStorageSettings = () =>
-    catalog.storageMode
-      ? void navigate({ to: "/yotile-bots/engines", search: { tab: "storage" } })
-      : setSyncOpen(true);
+    void navigate({ to: "/yotile-bots/engines", search: { tab: "storage" } });
   const bind = useBindBot();
 
   const [pairingOpen, setPairingOpen] = useState(false);
@@ -626,7 +623,6 @@ export function YotileBotsSidebarSection({ searchQuery = "" }: { searchQuery?: s
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchInitialQuery, setSearchInitialQuery] = useState("");
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
-  const [syncOpen, setSyncOpen] = useState(false);
   const [quickSyncing, setQuickSyncing] = useState(false);
   const [quickSyncError, setQuickSyncError] = useState("");
   const quickSyncLock = useRef(false);
@@ -634,7 +630,7 @@ export function YotileBotsSidebarSection({ searchQuery = "" }: { searchQuery?: s
   const isSyncing = quickSyncing || syncStatus?.state === "syncing";
   const syncError =
     quickSyncError ||
-    (syncStatus?.state === "error" ? syncStatus.lastError || text("Sync error", "同步异常") : "");
+    ((syncStatus?.lastError || syncStatus?.degraded) ? syncStatus.lastError || text("Sync error", "同步异常") : "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const roomsCatalog = useRooms();
@@ -702,12 +698,6 @@ export function YotileBotsSidebarSection({ searchQuery = "" }: { searchQuery?: s
     }
     window.addEventListener("keydown", openSearch);
     return () => window.removeEventListener("keydown", openSearch);
-  }, []);
-
-  const recordSyncStatus = useCallback((next: SyncStatus) => {
-    ++syncStatusRequest.current;
-    setQuickSyncError("");
-    setSyncStatus(next);
   }, []);
 
   const readSyncStatus = useCallback(async () => {
@@ -806,7 +796,7 @@ export function YotileBotsSidebarSection({ searchQuery = "" }: { searchQuery?: s
     try {
       const next = await triggerSync();
       setSyncStatus(next);
-      if (next.state === "error") {
+      if (next.lastError || next.degraded) {
         toastManager.add({
           type: "error",
           title: text("Sync failed", "多机同步失败"),
@@ -1220,7 +1210,7 @@ export function YotileBotsSidebarSection({ searchQuery = "" }: { searchQuery?: s
                   )}
                 </MenuGroup>
                 <MenuSeparator />
-                {!catalog.storageMode && syncStatus?.enabled && (
+                {catalog.storageMode === "agent" && syncStatus?.enabled && (
                   <MenuItem disabled={isSyncing} onClick={() => void runQuickSync()}>
                     <SidebarMenuLabel
                       icon={
@@ -1479,15 +1469,6 @@ export function YotileBotsSidebarSection({ searchQuery = "" }: { searchQuery?: s
           if (!next) setSearchInitialQuery("");
         }}
         onOpenSharedMemory={openSharedMemory}
-      />
-      <SyncDialog
-        open={syncOpen}
-        onOpenChange={setSyncOpen}
-        onStatusChange={recordSyncStatus}
-        readStatus={readSyncStatus}
-        quickSyncError={quickSyncError}
-        status={syncStatus}
-        quickSyncing={quickSyncing}
       />
       <SharedMemoryDialog
         open={shared !== null}

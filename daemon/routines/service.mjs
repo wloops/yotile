@@ -88,7 +88,7 @@ export function createRoutinesService({ root, home, stateFile, runStore, directo
     if (!routine && stored(store.read(), botId, id).active) fail(409, "任务运行或投递待核对，暂时无法删除");
     const next = previous ? rows.flatMap((row) => row.id !== id ? [row] : routine ? [routine] : []) : [...rows, routine];
     writeRoutines(dir, next);
-    onChanged();
+    onChanged?.();
     detach(scheduler.refresh);
     if (!routine) {
       try { store.update(botId, id, () => null); }

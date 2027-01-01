@@ -16,6 +16,8 @@ async function output(root, ...command) {
   return result.stdout;
 }
 
+export const artifactNames = new Set(["node_modules", "dist", ".next", ".vite", ".turbo"]);
+
 export function directories(root) {
   if (!entry(root)) return [];
   return fs.readdirSync(canonical(root), { withFileTypes: true })
@@ -28,7 +30,7 @@ export function repositoryMarker(root) {
 
 // Include ignored and untracked subdirectories in the repository graph. Skip only Git
 // metadata, which is followed through the worktree/alternates graph instead.
-export function inventory(root, { stopAt = new Set() } = {}) {
+export function inventory(root, { stopAt = new Set(), onRepository = () => {} } = {}) {
   const folders = [canonical(root)], repositories = [], artifacts = [], protectedPaths = [];
   const seen = new Set();
   let unsafe = false, bytes = 0, count = 0;
@@ -40,7 +42,10 @@ export function inventory(root, { stopAt = new Set() } = {}) {
     if (stopAt.has(dir)) continue;
     const repository = repositoryMarker(dir);
     const bare = repository && !entry(path.join(dir, ".git"));
-    if (repository) repositories.push(dir);
+    if (repository) {
+      repositories.push(dir);
+      onRepository(dir);
+    }
     if (entry(path.join(dir, ".yotile-snapshot.json"))) protectedPaths.push(dir);
     for (const { name } of fs.readdirSync(dir, { withFileTypes: true })) {
       if (++count > 1_000_000) throw new Error("asset inventory exceeds limit");
@@ -50,10 +55,11 @@ export function inventory(root, { stopAt = new Set() } = {}) {
       if (!seen.has(id)) { seen.add(id); bytes += Number(stat.blocks) * 512; }
       if (stat.isDirectory()) {
         if (name !== ".git" && !(bare && name === "objects")) folders.push(file);
-        if (["node_modules", "dist"].includes(name)) artifacts.push(file);
+        if (artifactNames.has(name)) artifacts.push(file);
       } else if (!stat.isFile()) {
-        unsafe = true;
-        if (stat.isSymbolicLink() && name === ".git") throw new Error("symlinked Git metadata");
+        if (stat.isSymbolicLink()) {
+          if (name === ".git") throw new Error("symlinked Git metadata");
+        } else unsafe = true;
       }
       if (/(?:^yotile|^hub-cache|^statev2)\.(?:db|sqlite)(?:[-.]|$)/.test(name)) protectedPaths.push(file);
     }
@@ -61,21 +67,33 @@ export function inventory(root, { stopAt = new Set() } = {}) {
   return { repositories: repositories.sort(), artifacts: artifacts.sort(), protectedPaths, unsafe, bytes };
 }
 
-function alternates(objects) {
+function readAlternates(objects) {
   const pending = [objects], seen = new Set([objects]);
+  let complete = true;
   while (pending.length) {
     const dir = pending.pop(), file = path.join(dir, "info", "alternates");
-    if (!entry(file)) continue;
-    if (!entry(file).isFile()) throw new Error("unreadable Git alternates");
-    for (const ref of fs.readFileSync(canonical(file), "utf8").split("\n").filter(Boolean)) {
-      const linked = fs.realpathSync.native(path.resolve(dir, ref));
-      if (seen.has(linked)) continue;
-      if (seen.size >= 256 || !entry(linked)?.isDirectory()) throw new Error("invalid Git alternate");
-      seen.add(linked);
-      pending.push(linked);
+    let refs;
+    try {
+      const stat = entry(file);
+      if (!stat) continue;
+      if (!stat.isFile()) throw new Error("unreadable Git alternates");
+      refs = fs.readFileSync(canonical(file), "utf8").split("\n").filter(Boolean);
+    } catch { complete = false; continue; }
+    for (const ref of refs) {
+      const resolved = path.resolve(dir, ref);
+      try {
+        const linked = fs.realpathSync.native(resolved);
+        if (seen.has(linked)) continue;
+        if (seen.size >= 256 || !entry(linked)?.isDirectory()) throw new Error("invalid Git alternate");
+        seen.add(linked);
+        pending.push(linked);
+      } catch {
+        if (seen.size < 256) seen.add(resolved);
+        complete = false;
+      }
     }
   }
-  return [...seen].slice(1).sort();
+  return { alternates: [...seen].slice(1).sort(), alternatesComplete: complete };
 }
 
 export function parseWorktreeList(value) {
@@ -93,16 +111,24 @@ export async function gitMetadata(root) {
   canonical(root);
   if (!repositoryMarker(root)) throw new Error("Git repository marker missing");
   const [location, history] = await Promise.all([
-    output(root, "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", "--git-path", "objects",
+    git(root, "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", "--git-path", "objects",
       "--is-bare-repository", "--is-shallow-repository"),
-    output(root, "worktree", "list", "--porcelain", "-z"),
+    git(root, "worktree", "list", "--porcelain", "-z"),
   ]);
-  const [gitDir, commonDir, objects, bare, shallow] = location.trimEnd().split("\n");
+  if (location.code !== 0 || history.code !== 0) throw new Error("Git metadata unavailable");
+  const [gitDir, commonDir, objects, bare, shallow] = location.stdout.trimEnd().split("\n");
   if (![gitDir, commonDir, objects].every((item) => path.isAbsolute(item ?? "")) || ![bare, shallow].every((v) => /^(true|false)$/.test(v)))
     throw new Error("invalid Git metadata paths");
   const real = [gitDir, commonDir, objects].map((file) => fs.realpathSync.native(file));
   return { root, gitDir: real[0], commonDir: real[1], objects: real[2], bare: bare === "true", shallow: shallow === "true",
-    worktrees: parseWorktreeList(history), alternates: alternates(real[2]) };
+    worktrees: parseWorktreeList(history.stdout), ...readAlternates(real[2]),
+    metadataWarnings: Boolean(location.stderr.trim() || history.stderr.trim()) };
+}
+
+function liveWorktree(tree) {
+  if (tree.prunable) return false;
+  try { return fs.statSync(tree.path, { throwIfNoEntry: false })?.isDirectory(); }
+  catch { return true; }
 }
 
 export function reverseDependencies(asset, repositories) {
@@ -112,20 +138,32 @@ export function reverseDependencies(asset, repositories) {
     for (const reference of references) {
       if (!isInside(repo.root, asset)) result.push({ from: repo.root, reference });
       for (const worktree of repo.worktrees) {
-        if (!isInside(worktree.path, asset)) result.push({ from: worktree.path, reference });
+        if (!isInside(worktree.path, asset) && liveWorktree(worktree)) result.push({ from: worktree.path, reference });
       }
     }
   }
   return [...new Map(result.map((ref) => [JSON.stringify(ref), ref])).values()];
 }
 
+export async function gitIgnoresDirectory(root, directory) {
+  const result = await git(root, "check-ignore", "--quiet", "--no-index", "--", path.relative(root, directory) + "/");
+  if (![0, 1].includes(result.code) || result.stderr.trim()) throw new Error("Git ignore evidence unavailable");
+  return result.code === 0;
+}
+
 export async function projectMain(root) {
   const origin = (await output(root, "config", "--get", "remote.origin.url")).trim();
   const fetch = (await output(root, "config", "--get-all", "remote.origin.fetch")).trim().split("\n");
-  const verified = fetch.some((ref) => /^\+?refs\/heads\/(?:\*:refs\/remotes\/origin\/\*|main:refs\/remotes\/origin\/main)$/.test(ref)) &&
-    !fetch.some((ref) => ref.startsWith("^"));
-  const target = (await git(root, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"));
-  return { origin, ref: "refs/remotes/origin/main", target: verified && target.code === 0 && oid.test(target.stdout.trim()) ? target.stdout.trim() : null };
+  const symbolic = await git(root, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD");
+  const refs = symbolic.code === 0 ? [symbolic.stdout.trim()] : ["refs/remotes/origin/main", "refs/remotes/origin/master"];
+  for (const ref of refs) {
+    const branch = ref.slice("refs/remotes/origin/".length);
+    if (!ref.startsWith("refs/remotes/origin/") || branch === "HEAD" || fetch.some((rule) => rule.startsWith("^"))) continue;
+    if (!fetch.some((rule) => ["refs/heads/*:refs/remotes/origin/*", "refs/heads/" + branch + ":" + ref].includes(rule.replace(/^\+/, "")))) continue;
+    const target = await git(root, "rev-parse", "--verify", ref + "^{commit}");
+    if (target.code === 0 && oid.test(target.stdout.trim())) return { origin, ref, target: target.stdout.trim() };
+  }
+  return { origin, ref: null, target: null };
 }
 
 async function mergeState(root, head, target, shallow) {
@@ -154,7 +192,7 @@ export async function gitState(meta, target) {
   const [headText, indexText, status, sparse, checkLocks] = await Promise.all([
     output(root, "rev-parse", "--verify", "HEAD^{commit}"),
     output(root, "ls-files", "-v", "--stage", "-z"),
-    output(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=all"),
+    output(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=no", "--ignore-submodules=none"),
     git(root, "config", "--type=bool", "--default=false", "--get", "core.sparseCheckout"),
     output(root, "rev-parse", "--git-path", "index.lock", "--git-path", "MERGE_HEAD", "--git-path", "CHERRY_PICK_HEAD",
       "--git-path", "REVERT_HEAD", "--git-path", "rebase-merge", "--git-path", "rebase-apply", "--git-path", "sequencer", "--git-path", "BISECT_LOG"),

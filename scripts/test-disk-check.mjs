@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
+import { canApproveCleanup, cleanupBytes, compareCleanupSize } from "../daemon/maintenance/cleanup-report.mjs";
 import { normalizeDiskCheckConfig } from "../daemon/maintenance/config.mjs";
 import { detectOpenFiles, parseDf, readDiskCheckReport, readLastDiskScan, runDiskCheck, scanWorktrees } from "../daemon/maintenance/disk-check.mjs";
 import { nextDiskCheckAt, runDiskCheckWorker, startDiskCheckScheduler } from "../daemon/maintenance/scheduler.mjs";
@@ -554,4 +555,14 @@ test("extra scan paths reject direct, intermediate and late symlinks", async (t)
   assert.equal(summary.worktrees, 0);
   assert.equal(summary.caches, 0);
   assert.match(report, /符号链接/);
+});
+
+
+test("cleanup space totals count selectable directories once and sort unknown sizes last", () => {
+  const row = (name, bytes, grade = "green", approvable = false) => ({ path: "/fixture/" + name, bytes, grade, approvable, reasons: [] });
+  const assets = [row("unknown", null, "yellow", true), row("tree/dist", 6, "yellow", true), row("tree", 10),
+    row("backup", 30, "yellow", true), row("blocked", 100, "yellow"), row("dirty", 200, "red")];
+  const selectable = assets.filter(canApproveCleanup).sort(compareCleanupSize);
+  assert.deepEqual(selectable.map(({ bytes }) => bytes), [30, 10, 6, null]);
+  assert.equal(cleanupBytes(selectable), 40);
 });

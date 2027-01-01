@@ -17,11 +17,19 @@ export function sqliteMode(env = process.env) {
   return chosen;
 }
 
-export function sqlitePath(mode, env = process.env) {
-  const home = path.join(os.homedir(), ".yotile");
+export function sqlitePath(mode, env = process.env, publicRoot = env.YOTILE_BOTS_DIR ?? path.join(os.homedir(), ".yotile/bots")) {
+  const directory = path.dirname(path.resolve(publicRoot));
   const cache = mode === "agent" || mode === "snapshot-follower";
-  return path.resolve((cache ? env.YOTILE_BOTS_CACHE_PATH ?? env.YOTILE_BOTS_DB_PATH : env.YOTILE_BOTS_DB_PATH) ??
-    path.join(home, cache ? "hub-cache.db" : "yotile.db"));
+  const explicit = cache ? env.YOTILE_BOTS_CACHE_PATH ?? env.YOTILE_BOTS_DB_PATH : env.YOTILE_BOTS_DB_PATH;
+  if (explicit != null) return path.resolve(explicit);
+  const basename = cache ? "hub-cache.db" : "yotile.db";
+  const filename = path.join(directory, basename);
+  const standardDirectory = path.resolve(os.homedir(), ".yotile");
+  if (directory !== standardDirectory && !fs.existsSync(filename) && fs.existsSync(path.join(standardDirectory, basename))) {
+    const option = cache ? "YOTILE_BOTS_CACHE_PATH" : "YOTILE_BOTS_DB_PATH";
+    throw storageError(409, "Custom YOTILE_BOTS_DIR would use a new SQLite database while the standard database exists. Set " + option + " explicitly.");
+  }
+  return filename;
 }
 
 // The compatibility tree is private to a daemon process, with a serialized request boundary.
@@ -30,7 +38,7 @@ export function createStorageRuntime({ publicRoot, localStateFile, env = process
   const mode = sqliteMode(env);
   protectCredential(env.YOTILE_BOTS_HUB_TOKEN);
   const replica = mode === "agent" || mode === "snapshot-follower";
-  const filename = sqlitePath(mode, env);
+  const filename = sqlitePath(mode, env, publicRoot);
   assertDisjoint(filename, publicRoot);
   assertDisjoint(filename, localStateFile);
   const hasLegacy = fs.existsSync(publicRoot) && !fs.existsSync(path.join(publicRoot, ".yotile-projection.json")) && readTree(publicRoot).length > 0;
@@ -280,16 +288,13 @@ export function createStorageRuntime({ publicRoot, localStateFile, env = process
     },
     syncEngine: {
       status: syncStatus,
-      worktreeBusy: () => false,
       withStableWorktree: (action) => Promise.resolve(transact(action)),
-      scheduleSync() {},
       async sync() {
         if (client) await client.refresh();
         else if (mode === "snapshot-follower") await follow();
         else if (backup) await backup.sync();
         return syncStatus();
       },
-      configure: () => syncStatus(),
       close() {
         closed = true;
         client?.close(); backup?.close(); clearInterval(followerTimer); clearInterval(reconcileTimer);

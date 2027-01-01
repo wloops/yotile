@@ -497,8 +497,8 @@ export function RulesPanel({ botId }: { botId: string }) {
             </h2>
             <p className="text-xs text-muted-foreground">
               {text(
-                "Switch between global principles and task-specific playbooks. Git syncs changes across devices automatically.",
-                "按需切换全局原则与分场景操作手册，修改后通过 Git 自动同步至各设备。",
+                "Switch between global principles and task-specific playbooks. Connected Agents receive changes from the Hub.",
+                "按需切换全局原则与分场景操作手册，已连接的 Agent 会从 Hub 接收更新。",
               )}
             </p>
           </div>

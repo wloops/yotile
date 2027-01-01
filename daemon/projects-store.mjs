@@ -123,8 +123,8 @@ export function createProjectsStore(options) {
     }
   }
   function syncInfo() {
-    const { enabled, state, lastSyncAt, conflict, paused } = getSyncStatus();
-    return { enabled, state, lastSyncAt, conflict: !!conflict, paused: !!paused };
+    const { enabled, state, lastSyncAt, conflict, paused, degraded } = getSyncStatus();
+    return { enabled, state, lastSyncAt, conflict: !!conflict, paused: !!paused, degraded: !!degraded };
   }
   function allowed(id, botId, recipients = []) {
     const p = read(id);
@@ -197,7 +197,7 @@ export function createProjectsStore(options) {
         fs.renameSync(staging, projectDir(p.id));
       } finally { fs.rmSync(staging, { recursive: true, force: true }); }
     }
-    scheduleSync();
+    scheduleSync?.();
     const role = permission(p, botId);
     return role ? { ...p, revision: sha256(raw), permission: role } : { id: p.id, transferred: true };
   }
@@ -241,7 +241,7 @@ export function createProjectsStore(options) {
         try { key = encodedKey && decodeURIComponent(encodedKey); }
         catch { fail(400, "无效项目文档路径"); }
         const result = projectDocument(projectDir(id), p, type, key, botId, body);
-        if (method === "PUT") scheduleSync();
+        if (method === "PUT") scheduleSync?.();
         return result;
       }
     }

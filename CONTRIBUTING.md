@@ -11,7 +11,7 @@ Start from a fresh checkout and use the tools listed in the [README](README.md).
 
 ## Daemon and verification
 
-Use Node 24 or 26 for the daemon and script tests. Run this smoke test when changing daemon HTTP or Git sync.
+Use Node 24 or 26 for the daemon and script tests. Run this smoke test when changing daemon HTTP.
 
 ~~~sh
 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false node --test scripts/smoke-daemon.mjs

@@ -7,7 +7,7 @@ import { atomicWrite, isValidDateKey, parseMemoryBullets, parseMemoryLineMeta, s
 import { readText, isId, fields, text } from "./project-documents.mjs";
 import { readSpaceMembership } from "./spaces-store.mjs";
 import { legacySourceIds } from "./legacy-source-ids.mjs";
-import { validateProjects } from "./sync-projects.mjs";
+import { validateProjects } from "./project-migration-validation.mjs";
 
 const json = (value) => JSON.stringify(value, null, 2) + "\n";
 const digest = (value) => sha256(JSON.stringify(value));

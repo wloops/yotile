@@ -1,10 +1,9 @@
-import { isDeepStrictEqual as equal } from "node:util";
 import { isValidDateKey, parseMemory, validMemory } from "./memory-store.mjs";
 import { SPACE_ID as UUID } from "./spaces-store.mjs";
 import { normalizeDelivery } from "./delivery/policy.mjs";
 
-export function conflict(file, reason) {
-  return Object.assign(new Error(`${file}：${reason}。请在数据仓库核对本机和远端版本，确认合并后重试`), {
+function conflict(file, reason) {
+  return Object.assign(new Error(`${file}：${reason}。请核对迁移来源后重试`), {
     conflict: { file, reason },
   });
 }
@@ -25,7 +24,7 @@ function json(file, raw) {
     const obj = JSON.parse(raw);
     if (obj && typeof obj === "object" && !Array.isArray(obj)) return obj;
   } catch {
-    // Do not surface JSON.parse excerpts containing private data in sync status.
+    // Do not surface JSON.parse excerpts containing private data during migration.
   }
   throw conflict(file, "无法读取 JSON 对象");
 }
@@ -59,24 +58,6 @@ function profile(file, raw) {
   return p;
 }
 
-function choose(file, base, remote, local, reason) {
-  if (equal(remote, local) || equal(local, base)) return remote;
-  if (equal(remote, base)) return local;
-  throw conflict(file, reason);
-}
-
-function mergeProfile(file, versions) {
-  const [base, remote, local] = versions.map((raw) => raw == null ? null : profile(file, raw));
-  if (!base && !equal(remote, local)) throw conflict(file, "两端独立创建了不同的同 ID 项目");
-  // Access is a single decision: never combine a transfer with an independent grant.
-  const acl = (p) => access.map((key) => p?.[key]);
-  choose(file, acl(base), acl(remote), acl(local), "两端同时修改了权限、归属、生命周期或交付策略");
-  const merged = {};
-  for (const key of fields)
-    merged[key] = choose(file, base?.[key], remote[key], local[key], `两端同时修改了 ${key}`);
-  return JSON.stringify(merged, null, 2) + "\n";
-}
-
 function records(file, name, raw) {
   const jsonl = archive.test(name);
   const date = daily.exec(name)?.[1];
@@ -103,27 +84,6 @@ function records(file, name, raw) {
     rows.set(row.id, row);
   }
   return { rows, title };
-}
-
-function sameArchiveEntry(remote, local) {
-  if (typeof remote?.archivedAt !== "string" || typeof local?.archivedAt !== "string") return false;
-  return equal({ ...remote, archivedAt: local.archivedAt }, local);
-}
-
-function mergeRecords(file, name, versions) {
-  const [base, remote, local] = versions.map((raw) => records(file, name, raw));
-  const title = choose(file, base.title, remote.title, local.title, "标题冲突");
-  const prefix = archive.test(name) ? "" : "- ";
-  const lines = title ? [title, ""] : [];
-  for (const id of new Set([...remote.rows.keys(), ...local.rows.keys()])) {
-    const before = base.rows.get(id), theirs = remote.rows.get(id), ours = local.rows.get(id);
-    // Independent Sleep runs can record the same entry at different times.
-    const row = name === "archive/memory-archive.jsonl" && !equal(before, theirs) && !equal(before, ours) && sameArchiveEntry(theirs, ours)
-      ? (theirs.archivedAt <= ours.archivedAt ? theirs : ours)
-      : choose(file, before, theirs, ours, "同一 ID 的编辑或删除冲突");
-    if (row) lines.push(prefix + JSON.stringify(row));
-  }
-  return lines.length ? lines.join("\n") + "\n" : "";
 }
 
 function validateDecisions(file, rows) {
@@ -176,28 +136,7 @@ function pinned(file, raw) {
   return raw.slice(start, end).replaceAll("\r\n", "\n");
 }
 
-// Build the semantic plan from the three committed trees, not just Git's unmerged stages.
-export async function projectMerges(base, remote, local) {
-  const plan = new Map();
-  for (const file of new Set([...base.files.keys(), ...remote.files.keys(), ...local.files.keys()])) {
-    if (!file.startsWith("_projects/")) continue;
-    const [before, theirs, ours] = [base, remote, local].map((tree) => tree.files.get(file));
-    if (before === theirs || before === ours || theirs === ours) continue;
-    if (!theirs || !ours) throw conflict(file, "一端删除，另一端修改");
-    const name = file.split("/").slice(2).join("/");
-    if (name !== "project.json" && name !== "MEMORY.md" && !structured(name)) continue;
-    const versions = await Promise.all([base, remote, local].map((tree) => tree.read(file)));
-    if (name === "project.json") plan.set(file, mergeProfile(file, versions));
-    else if (name === "MEMORY.md") {
-      const versionsPinned = versions.map((raw) => pinned(file, raw));
-      choose(file, ...versionsPinned, "两端同时修改了 Pinned");
-    } else plan.set(file, mergeRecords(file, name, versions));
-  }
-  return plan;
-}
-
-// The candidate can be a fetched commit, local tip, or a not-yet-committed merge index.
-export async function validateProjects(tree, parents = []) {
+export async function validateProjects(tree) {
   const projects = new Set();
   const ids = new Set();
   for (const file of tree.files.keys()) {
@@ -221,20 +160,5 @@ export async function validateProjects(tree, parents = []) {
   for (const id of projects) {
     const file = `_projects/${id}/project.json`;
     await validateMembers(tree, file, profile(file, await tree.read(file)));
-  }
-  for (const parent of parents) {
-    for (const [file, hash] of parent.files) {
-      if (!/^_projects\/[^/]+\/(?:project\.json|STATE\.md)$/.test(file) || hash === tree.files.get(file)) continue;
-      if (file.endsWith("project.json")) {
-        if (!tree.files.has(file)) throw conflict(file, "项目注册不能直接删除，请改为归档");
-        continue;
-      }
-      const previous = records(file, "STATE.md", await parent.read(file)).rows;
-      const current = records(file, "STATE.md", await tree.read(file)).rows;
-      for (const [id, row] of previous) {
-        if (!current.has(id) || (row.status === "done" && current.get(id).status !== "done"))
-          throw conflict(file, "任务缺少结束标记或已结束任务被重新激活");
-      }
-    }
   }
 }

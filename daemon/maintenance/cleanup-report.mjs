@@ -1,3 +1,26 @@
+import path from "node:path";
+
+export function canApproveCleanup({ grade, approvable, reasons }) {
+  return (grade === "green" || (grade === "yellow" && approvable)) && !reasons.some((reason) => reason.grade === "red");
+}
+
+export function compareCleanupSize(a, b) {
+  return (b.bytes ?? -1) - (a.bytes ?? -1) || a.path.localeCompare(b.path);
+}
+
+export function cleanupBytes(assets) {
+  const paths = new Set(assets.filter(({ bytes }) => bytes != null).map(({ path }) => path));
+  const counted = new Set();
+  return assets.reduce((total, asset) => {
+    if (asset.bytes == null || counted.has(asset.path)) return total;
+    counted.add(asset.path);
+    for (let parent = path.dirname(asset.path); parent !== path.dirname(parent); parent = path.dirname(parent)) {
+      if (paths.has(parent)) return total;
+    }
+    return total + asset.bytes;
+  }, 0);
+}
+
 const detailLimit = 12;
 
 function sampleLists(record, keys) {
