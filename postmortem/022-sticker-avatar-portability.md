@@ -1,0 +1,5 @@
+# PM-022: Keep sticker avatars portable and their editor controls clickable
+
+Keep the legacy `icon` as a shape or emoji, and store the optional material and resting face alongside it. In particular, a profile edit that omits `avatarAppearance` must not reset the sticker choices; an explicit `null` resets them. The native avatar still uses `t3.json.iconPath` and the existing PNG/SVG paths. Do not overwrite a valid synced sticker image just because a different device without WebGL2 makes an unrelated settings edit.
+
+In the create dialog, the generic portaled select opened, but its options could not receive pointer input. The avatar editor keeps the face and view choices inside the dialog as native radio groups with static avatar previews. Each preview changes only its own option, using the same idle defaults and shared renderer as the main avatar. `BotNavigation.browser.test.tsx` exercises both controls inside the actual dialog; `scripts/smoke-daemon.mjs` verifies the legacy defaults, partial updates, explicit reset and Git round trip.

@@ -1,0 +1,8 @@
+# Local T3 Code checkout & build workspace (managed by setup.mjs)
+/t3code/
+
+# OS & editor junk
+.DS_Store
+*.log
+.env
+.env.*

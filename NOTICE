@@ -1,0 +1,12 @@
+Yotile Bots includes felt plush silhouette textures and the sRGB tinting curve
+derived from @norbert_bodziony/bloub (https://github.com/NorbertBodziony/bloub),
+copyright (c) Jérémy Perret, licensed under the MIT License.
+
+Yotile Bots also includes the sticker material and shared rendering code from
+Bloub Core v3.0.1 (https://github.com/meowsora/bloub), copyright (c) 2026
+Jérémy Perret and MeowSora, licensed under the MIT License. The full notice is
+in overlay/apps/web/public/yotile-plush/bloub-sticker.LICENSE.
+
+Integration patches in t3code.patch include portions of T3 Code
+(https://github.com/pingdotgg/t3code), Copyright (c) 2026 T3 Tools Inc.,
+licensed under the MIT License.

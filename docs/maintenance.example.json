@@ -1,0 +1,13 @@
+{
+  "diskCheck": {
+    "enabled": false,
+    "schedule": { "type": "weekly", "weekday": 0, "hour": 4, "minute": 0 },
+    "volume": "~",
+    "extraWorktreeDirs": [],
+    "extraCachePaths": {},
+    "reportPath": "~/.local/state/yotile-disk-report.txt",
+    "trendsPath": "~/.local/state/yotile-disk-trends.jsonl",
+    "logRetentionDays": 7,
+    "cleanClosedRotatedLogs": false
+  }
+}

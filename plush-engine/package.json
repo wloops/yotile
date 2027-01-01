@@ -1,0 +1,10 @@
+{
+  "name": "yotile-plush-engine",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@norbert_bodziony/bloub": "^0.7.0",
+    "@solidjs/web": "^2.0.0-rc.0",
+    "solid-js": "^2.0.0-rc.0"
+  }
+}

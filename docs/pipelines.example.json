@@ -1,0 +1,41 @@
+{
+  "enabled": false,
+  "schedulerDeviceId": "primary-example-device",
+  "intervalSeconds": 1800,
+  "stateDir": "~/.local/state/feedback-pipeline",
+  "gateway": {
+    "url": "http://127.0.0.1:3425/v1/chat/completions",
+    "model": "example-small-model",
+    "credential": {
+      "env": "FEEDBACK_GATEWAY_API_KEY",
+      "optional": true
+    }
+  },
+  "pipelines": [
+    {
+      "id": "example-feedback",
+      "botId": "00000000-0000-4000-8000-000000000001",
+      "projectName": "示例项目",
+      "adapter": "example-inbox",
+      "module": "example/inbox.mjs",
+      "options": {
+        "url": "https://feedback.example.invalid/messages",
+        "credential": {
+          "env": "FEEDBACK_SOURCE_TOKEN"
+        }
+      },
+      "t3": {
+        "projectKey": "example.invalid/demo/repository",
+        "executable": "~/.local/bin/t3",
+        "baseDir": "~/.t3",
+        "baseRef": "origin/main",
+        "provider": "example-provider",
+        "model": "example-model",
+        "checkCommands": [
+          "npm test",
+          "npm run check"
+        ]
+      }
+    }
+  ]
+}

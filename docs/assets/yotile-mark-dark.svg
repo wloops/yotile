@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <title>Yotile · Brand Mark (Dark)</title>
+  <!-- 底层承托条（双层模块化底座） -->
+  <rect x="14.4" y="49.4" width="35.2" height="6.8" rx="3.4" fill="#F4F5F6" fill-opacity="0.24" />
+  <!-- 上层主磁贴卡片 -->
+  <rect x="10.9" y="43.4" width="42.2" height="9.3" rx="4.15" fill="#F4F5F6" />
+  <!-- 朱砂橙连续曲率超椭圆头部（-9.5° 微倾）+ 偏右上探索双眸 -->
+  <g transform="translate(32 23.9) rotate(-9.5)">
+    <path d="M 0 -15.05 C 13.47 -15.05 15.05 -13.47 15.05 0 C 15.05 13.47 13.47 15.05 0 15.05 C -13.47 15.05 -15.05 13.47 -15.05 0 C -15.05 -13.47 -13.47 -15.05 0 -15.05 Z" fill="#FF5429" />
+    <rect x="-3.51" y="-6.0" width="4.12" height="8.18" rx="2.06" fill="#111316" />
+    <rect x="6.04" y="-6.0" width="4.12" height="8.18" rx="2.06" fill="#111316" />
+  </g>
+</svg>

@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check whitespace and public content
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$BASE" ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE=$(git hash-object -t tree /dev/null)
+          fi
+          git diff --check "$BASE" HEAD
+          export LEAK_PATTERN='/(Users|home)/[[:alnum:]_.-]+/|[A-Za-z]:\\Users\\|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,}'
+          git diff --diff-filter=AMR --name-only -z "$BASE" HEAD |
+            while IFS= read -r -d '' file; do
+              if git diff --no-ext-diff --no-textconv --no-color -U1 "$BASE" HEAD -- ":(literal)$file" |
+                awk '
+                  BEGIN {
+                    header = "-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----"
+                    body = "[A-Za-z0-9+/]{16,}={0,2}([^A-Za-z0-9+/=]|$)"
+                  }
+                  /^@@ / { hunk = 1; previous_header = previous_added = 0; next }
+                  hunk && /^[+ ]/ {
+                    added = substr($0, 1, 1) == "+"
+                    line = substr($0, 2)
+                    gsub(/\/(Users|home)\/(dev|example|fixture|user)\//, "/", line)
+                    if (added && (line ~ ENVIRON["LEAK_PATTERN"] || line ~ (header "[[:space:]]*" body))) found = 1
+                    if (previous_header && (previous_added || added) && line ~ ("^[[:space:]]*" body)) found = 1
+                    previous_header = line ~ (header "[[:space:]]*\r?$")
+                    previous_added = added
+                  }
+                  END { exit !found }
+                '; then
+                echo "Possible private path or credential in $file"
+                exit 1
+              else
+                status=$?
+                if [[ $status -ne 1 ]]; then exit "$status"; fi
+              fi
+            done
+      - name: Run daemon and script tests
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        run: >-
+          node --test
+          scripts/smoke-daemon.mjs
+          scripts/test-storage-v2.mjs
+          scripts/test-hub-v2.mjs
+          scripts/test-kernel-v2.mjs
+          scripts/test-room-daemon-v2.mjs
+          scripts/test-delivery-v1.mjs
+          scripts/test-disk-check.mjs
+          scripts/test-cleanup-evidence.mjs
+          scripts/pipelines.test.mjs
+          scripts/routines.test.mjs
+          scripts/smoke-context-v1.mjs
+          scripts/smoke-memory-v1.mjs
+          scripts/smoke-memory-live-preview.mjs
+          scripts/smoke-memory-semantic.mjs
+          scripts/smoke-migration-ops.mjs
+          scripts/smoke-sync-projects.mjs
+          scripts/smoke-unified-search.mjs
