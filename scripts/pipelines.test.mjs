@@ -13,7 +13,7 @@ import { Repository } from '../daemon/storage/repository.mjs';
 import { SQLiteAdapter } from '../daemon/storage/sqlite-adapter.mjs';
 import { runPipelines } from '../daemon/pipelines/engine.mjs';
 import { T3ReceiptObserver } from '../daemon/kernel/t3-receipt-observer.mjs';
-import { stateBinding } from '../daemon/pipelines/state.mjs';
+import { directSourceKey, stateBinding } from '../daemon/pipelines/state.mjs';
 import { createPipelineHandoff, createPipelineService } from '../daemon/pipelines/service.mjs';
 import { legacySourceIds } from '../daemon/context-recall.mjs';
 import { createWorkspaceReader } from '../daemon/pipelines/workspace.mjs';
@@ -1072,4 +1072,183 @@ test('revocation during report lookup fences the write, handoff, and source wate
   assert.equal(state.pendingInvestigations[row.batchId].phase, 'pending');
   assert.equal(n.calls.filter(({ method, path }) => method === 'POST' && path.includes('/comments')).length, 0);
   assert.equal(native.delivered.mock.callCount(), 0);
+});
+
+async function multiSourceFixture(t, discover = false) {
+  const f = await fixture(t);
+  const connectedAt = reportAt(60);
+  await writeFile(join(f.yotile, 'pipeline-adapters', f.pipeline.module), [
+    'export async function createAdapter(options, { fetch, credential }) {',
+    '  const key = await credential(options.credential);',
+    '  async function request(path, body) {',
+    '    const response = await fetch(options.origin + path, { method: body ? "POST" : "GET",',
+    '      headers: { Authorization: "Bearer " + key }, body: body && JSON.stringify(body) });',
+    '    if (!response.ok) throw new Error("fixture request failed");',
+    '    return response.json();',
+    '  }',
+    '  const poll = ({ sourceId, floor }) => request("/channel/" + sourceId + "?floor=" + floor);',
+    '  async function image(ref, id) {',
+    '    if (ref !== "image") throw new Error("wrong attachment ref");',
+    '    return { mime: "image/png", bytes: Uint8Array.from(await request("/asset/" + id)) };',
+    '  }',
+    '  return { identity: options.origin,',
+    discover
+      ? '    pollSources: () => [{ id: "channel-a", name: "Channel A", poll }, { id: "channel-b", name: "Channel B", poll }],'
+      : '    sourceNames: ["Channel A", "Channel B"], resolveSource: (name) => name.toLowerCase().replace(" ", "-"), poll,',
+    '    directSources: [{ id: "direct-a", name: "Direct A", connectedAt: ' + JSON.stringify(connectedAt) + ' }],',
+    '    async pollDirect(id, state, now, authorize) {',
+    '      const result = await authorize(() => request("/direct/" + id + "?floor=" + Date.parse(state.lastSeenAt ?? state.connectedAt)));',
+    '      return { ...result, readAttachment: (ref) => image(ref, id) };',
+    '    },',
+    '    readAttachment: (ref, { sourceId }) => image(ref, sourceId),',
+    '    planIssue({ batch }) { return { action: "create", body: { id: batch.id, sourceId: batch.sourceId } }; },',
+    '    applyIssue(plan, { recovering, sourceId, attachments }) {',
+    '      if (plan.body.sourceId !== sourceId) throw new Error("wrong source");',
+    '      return request("/register/" + sourceId, { id: plan.body.id, recovering, attachments });',
+    '    },',
+    '  };',
+    '}',
+  ].join(String.fromCharCode(10)));
+  return { ...f, connectedAt,
+    attachment: (id) => join(f.stateDir, 'attachments', f.pipeline.id, id, 'shared-message', 'image-1.png') };
+}
+
+test('version-1 source cursors survive reload and recover attachments and batches by source ID', async (t) => {
+  const f = await multiSourceFixture(t);
+  const binding = await fixtureBinding(f);
+  const directKey = directSourceKey('direct-a');
+  const digest = (id) => fingerprint('direct-a:' + id);
+  const oldBatch = 'fb_' + fingerprint(f.pipeline.id + ':old-message').slice(0, 40);
+  const oldSource = { ...emptyState(), name: 'Channel A', lastSeenAt: reportAt(30), initialFrom: null, legacyBatchKeys: true,
+    seenIds: { 'old-message': reportAt(30) }, issues: { [oldBatch]: { id: 'old-issue' } } };
+  await f.seed({ ...emptyState(), binding, sources: { 'channel-a': oldSource }, directSources: {
+    [directKey]: { connectedAt: f.connectedAt, lastSeenAt: reportAt(10), seenCount: 1, boundaryIds: [digest('already-seen')] },
+  } });
+  let failRegistration = true;
+  const transport = network({ classification: { ...triage, cleanedBody: 'Panel stopped opening', businessMessageIds: ['shared-message'] },
+    respond(url, method, body) {
+      const id = url.pathname.split('/').at(-1);
+      if (url.pathname.startsWith('/channel/') || url.pathname.startsWith('/direct/')) {
+        assert.equal(method, 'GET');
+        if (id === 'channel-a') assert.ok(Number(url.searchParams.get('floor')) >= Date.parse(reportAt(30)));
+        if (id === 'direct-a') assert.equal(Number(url.searchParams.get('floor')), Date.parse(reportAt(10)));
+        return reply({ messages: [message('shared-message', 10, { images: ['image'] }),
+          ...(id === 'direct-a' ? [message('already-seen', 10)] : [])] });
+      }
+      if (url.pathname.startsWith('/asset/')) return reply([id === 'channel-a' ? 1 : id === 'channel-b' ? 2 : 3]);
+      if (url.pathname.startsWith('/register/')) {
+        assert.equal(body.attachments[0].path, f.attachment(id));
+        if (id === 'channel-b' && failRegistration) return new Response(null, { status: 503 });
+        assert.equal(body.recovering, id === 'channel-b');
+        return reply({ id: body.id });
+      }
+    },
+  });
+  const { exec } = t3(t);
+  const run = () => runPipelines(f.config, {}, { ...f.dependencies, ...transport, exec });
+  assert.match((await run()).results[0].error, /来源读取或处理失败/);
+  const interrupted = await f.state();
+  assert.equal(interrupted.sources['channel-b'].pending.batch.sourceId, 'channel-b');
+  assert.equal(interrupted.sources['channel-a'].legacyBatchKeys, true);
+  assert.equal(interrupted.sources['channel-a'].issues[oldBatch].id, 'old-issue');
+  assert.equal(interrupted.directSources[directKey].seenCount, 2);
+  assert.deepEqual(interrupted.directSources[directKey].boundaryIds, [digest('already-seen'), digest('shared-message')]);
+  failRegistration = false;
+  const recovered = (await run()).results[0];
+  assert.equal(recovered.error, undefined);
+  assert.ok(recovered.recovered.threadId);
+  assert.equal((await run()).results[0].observed, 0);
+  const saved = await f.state();
+  assert.equal(saved.binding, binding);
+  assert.equal(saved.sources['channel-b'].lastSeenAt, reportAt(10));
+  assert.equal(saved.sources['channel-b'].pending, null);
+  assert.deepEqual(saved.directSources, interrupted.directSources);
+  const ids = ['channel-a', 'channel-b', 'direct-a'];
+  for (const [index, id] of ids.entries()) {
+    assert.deepEqual([...await readFile(f.attachment(id))], [index + 1]);
+    const batch = 'fb_' + fingerprint(JSON.stringify([f.pipeline.id, id, 'shared-message'])).slice(0, 40);
+    const history = id === 'direct-a' ? saved.directSources[directKey].business : saved.sources[id];
+    assert.ok(history.issues[batch]);
+    assert.ok(history.threads[batch]);
+  }
+  assert.equal(transport.calls.filter(({ path }) => path.startsWith('/asset/')).length, 3);
+  assert.equal(exec.mock.callCount(), 3);
+  const service = await createPipelineService({ ...f.dependencies, path: f.file, getDeviceId: () => 'peer-test' });
+  t.after(() => service.close());
+  const status = await service.status(botId, f.pipeline.id);
+  assert.equal(status.seen, 5);
+  assert.equal(status.lastSeenAt, reportAt(10));
+  assert.deepEqual(status.sourceStatuses.map(({ sourceId }) => sourceId), ids.slice(0, 2));
+});
+
+test('discovered sources keep bindings, attachment paths, and credential origins fenced', async (t) => {
+  const f = await multiSourceFixture(t, true);
+  const binding = await fixtureBinding(f);
+  const fetchImpl = t.mock.fn(async () => reply({ messages: [] }));
+  const run = (pipeline = f.pipeline) => runPipelines({ ...f.config, pipelines: [pipeline] }, {}, { ...f.dependencies, fetchImpl });
+  const row = { ...emptyState(), name: 'Channel A', lastSeenAt: reportAt(30) };
+  for (const state of [
+    { sources: { 'channel-a': row } },
+    { binding: 'different-owner', directSources: { [directSourceKey('direct-a')]: {
+      connectedAt: f.connectedAt, lastSeenAt: null, seenCount: 0, boundaryIds: [],
+    } } },
+    { binding, sources: { '../escape': row } },
+  ]) {
+    await f.seed({ ...emptyState(), ...state });
+    const before = await readFile(f.stateFile);
+    assert.match((await run()).results[0].error, /历史状态归属|流水线状态无效/);
+    assert.deepEqual(await readFile(f.stateFile), before);
+  }
+  assert.equal(fetchImpl.mock.callCount(), 0);
+  await f.seed({ ...emptyState(), binding });
+  const fenced = { ...f.pipeline, httpCredentialOrigins: ['https://approved.example.invalid'] };
+  assert.match((await run(fenced)).results[0].error, /超出本机授权的目标/);
+  assert.equal(fetchImpl.mock.callCount(), 0);
+  assert.equal((await f.state()).directSources[directSourceKey('direct-a')].lastSeenAt, null);
+  assert.equal((await run()).results[0].error, undefined);
+  assert.equal(fetchImpl.mock.callCount(), 3);
+  assert.deepEqual(Object.keys((await f.state()).sources), ['channel-a', 'channel-b']);
+});
+
+test('revocation between direct-source reads stops the next request and preserves the cursor', async (t) => {
+  const f = await multiSourceFixture(t);
+  const key = directSourceKey('direct-a');
+  const cursor = { connectedAt: f.connectedAt, lastSeenAt: reportAt(30), seenCount: 1, boundaryIds: [fingerprint('direct-a:old')] };
+  await f.seed({ ...emptyState(), binding: await fixtureBinding(f), directSources: { [key]: cursor } });
+  const module = join(f.yotile, 'pipeline-adapters', f.pipeline.module);
+  const code = await readFile(module, 'utf8');
+  await writeFile(module, code.replace('return { ...result, readAttachment:', 'await request("/next-page"); return { ...result, readAttachment:'));
+  let allowed = true;
+  const fetchImpl = t.mock.fn(async () => {
+    allowed = false;
+    return reply({ messages: [] });
+  });
+  const { results } = await runPipelines(f.config, {}, { ...f.dependencies, fetchImpl, assertAccess() {
+    if (!allowed) throw Object.assign(new Error('Access revoked'), { code: 'AUTH_REVOKED_OR_DRIFTED' });
+  } });
+  assert.equal(results[0].error, 'AUTH_REVOKED_OR_DRIFTED');
+  assert.equal(fetchImpl.mock.callCount(), 1);
+  assert.deepEqual((await f.state()).directSources[key], cursor);
+});
+
+test('a failed direct cursor save cannot be replayed by later source writes', async (t) => {
+  const f = await multiSourceFixture(t);
+  const key = directSourceKey('direct-a');
+  const cursor = { connectedAt: f.connectedAt, lastSeenAt: reportAt(30), seenCount: 1, boundaryIds: [fingerprint('direct-a:old')] };
+  let saved = { version: 1, pipelines: { [f.pipeline.id]: {
+    ...emptyState(), binding: await fixtureBinding(f), directSources: { [key]: cursor },
+  } } };
+  const stateStore = {
+    read: () => structuredClone(saved),
+    save(_dir, state) {
+      if (state.pipelines[f.pipeline.id].directSources[key].lastSeenAt === reportAt(10)) throw new Error('Fixture disk write failed');
+      saved = structuredClone(state);
+    },
+  };
+  const fetchImpl = async (input) => reply({ messages: new URL(input).pathname.startsWith('/direct/')
+    ? [message('ignored-message', 10, { ignored: true, text: '' })] : [] });
+  const { results } = await runPipelines(f.config, {}, { ...f.dependencies, stateStore, fetchImpl });
+  assert.match(results[0].error, /无法保存直连来源水位/);
+  assert.deepEqual(saved.pipelines[f.pipeline.id].directSources[key], cursor);
+  assert.deepEqual(Object.keys(saved.pipelines[f.pipeline.id].sources), ['channel-a', 'channel-b']);
 });

@@ -3,6 +3,7 @@ import { dirname, join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assertTrackerAdapter } from './tracker.mjs';
 import { makeRedactor, PipelineError, plainObject } from './core.mjs';
+import { validSourceId } from './state.mjs';
 
 async function adapterUrl(home, module) {
   if (!/^(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.mjs$/.test(module)) {
@@ -162,10 +163,17 @@ export async function loadAdapter(pipeline, { home, ...context }) {
   } catch {
     throw new PipelineError('适配器加载或初始化失败');
   }
-  if (!adapter || typeof adapter.identity !== 'string' || !adapter.identity.trim() || typeof adapter.poll !== 'function' ||
+  if (!adapter || typeof adapter.identity !== 'string' || !adapter.identity.trim() ||
+      (typeof adapter.poll !== 'function' && typeof adapter.pollSources !== 'function' && !adapter.directSources?.length) ||
       (adapter.source !== undefined && typeof adapter.source !== 'string') ||
-      ['planIssue', 'applyIssue', 'readAttachment', 'validateState'].some((name) =>
-        adapter[name] !== undefined && typeof adapter[name] !== 'function')) {
+      ['poll', 'pollSources', 'pollDirect', 'resolveSource', 'planIssue', 'applyIssue', 'readAttachment', 'validateState'].some((name) =>
+        adapter[name] !== undefined && typeof adapter[name] !== 'function') ||
+      (adapter.sourceNames !== undefined && (!stringList(adapter.sourceNames) ||
+        (adapter.sourceNames.length && (typeof adapter.resolveSource !== 'function' || typeof adapter.poll !== 'function')) ||
+        adapter.pollSources !== undefined)) ||
+      (adapter.directSources !== undefined && (!Array.isArray(adapter.directSources) ||
+        (adapter.directSources.length && typeof adapter.pollDirect !== 'function'))) ||
+      (adapter.legacySourceId !== undefined && !validSourceId(adapter.legacySourceId))) {
     throw new PipelineError('适配器接口无效');
   }
   if (adapter.tracker !== undefined) assertTrackerAdapter(adapter.tracker);

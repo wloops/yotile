@@ -92,8 +92,11 @@ export function createAdapter(options, { fetch, credential }) {
 
 - `createAdapter(options, context)` 可返回 Promise。每轮创建实例，`identity` 是稳定的来源和目标标识。适配器变更目标时应更换流水线 ID。可选 `source` 用于提示词。
 - `poll({ state, floor, now, lookbackHours })` 必须读完整个增量，返回 `{ messages, state?, pages?, truncated? }`。时间下限 `floor` 为毫秒且包含该时刻。未读完时设置 `truncated: true`。可选 `state` 返回无凭据的标量字段，保留键为 `seenIds`、`issues`、`threads`、`pending`、`lastSeenAt`、`initialFrom`、`binding`、`sources`、`directSources`、`pendingInvestigations` 和 `lastRun`。可实现 `validateState(state)` 用于核对旧目标。
+- 多频道适配器可实现 `pollSources({ authorize })`，返回 `[{ id, name, poll? }]`。也可提供 `sourceNames` 和`resolveSource(name)`，由引擎根据名称解析稳定来源 ID。引擎向每个来源的 `poll` 传入独立的 `state`、`floor`、`sourceId` 与 `authorize`；如条目未提供读取函数，则调用适配器的 `poll`。
+- 直连来源通过 `directSources: [{ id, name, connectedAt? }]` 和 `pollDirect(id, cursor, now, authorize)` 接入。时间下限为 `cursor.lastSeenAt ?? cursor.connectedAt`。适配器须核实来源、权限并标记应忽略的内容。直连游标保留接入时间、累计计数和同时间戳去重摘要。分诊仍要求能校验的业务原文和消息 ID。
+- 多来源消息在各自目录保存附件。`readAttachment(ref, { state, sourceId })` 可按来源读取，也可由轮询结果提供范围已固定的 `readAttachment`。普通轮询的状态字段规则适用于各来源，另保留 `name` 和`legacyBatchKeys`。
+- 版本 1 的历史必须匹配当前流水线绑定。已有单来源历史可由适配器指定 `legacySourceId`，将其关联到已发现的同一来源并保留待恢复批次的原始 ID。
 - 消息格式为 `{ id, createdAt, sender, senderId, text, images }`。`id` 使用源端稳定 ID，最多 128 个 ASCII 字母、数字、下划线或短横线。`createdAt` 使用带时区的 ISO 时间，`images` 为字符串引用数组，无图片时传空数组。可加布尔值 `ignored` 或 `truncated`。前者跳过分诊，后者表示单条消息被源端截断。
-- 可选 `readAttachment(ref, { state })` 返回 `{ mime, bytes }`，`bytes` 用 `Uint8Array`。适配器验证引用范围及来源，引擎验证类型、大小并保存。
 - 可选 `planIssue({ batch, triage, attachments, issues, pipelineId })` 仅做读取和查重，返回含 `action` 的 JSON 计划。`review` 只保留人工核对，可带 `relatedIssue: { id, key }`。`create` 或 `append` 需提供 `applyIssue(plan, { recovering, batchId })`，返回 `{ id, key? }`。用 `batchId` 派生外部幂等键。恢复时先查询该键，确认已有结果便直接返回。
 - `context.fetch` 在读取和演练阶段只允许 GET、HEAD，拒绝重定向。只有执行工单计划期间允许写请求，每次写请求发出前会复查 Bot 权限和当前项目绑定。`context.dryRun` 标记演练。`context.credential(spec)` 解析凭据并加入日志脱敏。适配器不得把凭据、回复令牌或带凭据 URL 放入返回内容或自行记录到日志。
 - 可选 `tracker` 实现[共享 Tracker 契约](proposals/004-controlled-feedback-and-delivery-pipelines.md#1-共用执行护栏与-tracker-契约)。配置 Tracker 时，需求和咨询登记后交棒给主责 Bot，疑似缺陷进入隔离排查，报告回写原工单。省略 Tracker 时，引擎仍可通过 `planIssue` 和 `applyIssue` 登记工单。

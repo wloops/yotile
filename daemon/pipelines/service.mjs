@@ -17,12 +17,26 @@ const editableText = (value) => typeof value === 'string' && value.trim() && val
 const patchKeys = ['enabled', 'projectName', 't3', 'options', 'confirmIdentityChange', 'revision'];
 const stale = () => failure(409, '本机流水线配置已变更，请刷新后重试');
 
-function stateStats(state) {
+function stateStats(state, redact) {
   const counts = (history) => ({ seenCount: Object.keys(history.seenIds).length, issueCount: Object.keys(history.issues).length,
     threadCount: Object.keys(history.threads).length, pendingCount: Number(Boolean(history.pending)) });
   const totals = state ? counts(state) : { seenCount: null, issueCount: null, threadCount: null, pendingCount: null };
-  if (state) totals.pendingCount += Object.values(state.pendingInvestigations ?? {}).filter(({ phase }) => phase !== 'notified').length;
-  return { ...totals, lastSeenAt: state?.lastSeenAt ?? null, sourceStatuses: [] };
+  if (!state) return { ...totals, lastSeenAt: null, sourceStatuses: [] };
+  totals.pendingCount += Object.values(state.pendingInvestigations ?? {}).filter(({ phase }) => phase !== 'notified').length;
+  let lastSeenAt = state.lastSeenAt ?? null;
+  const sourceStatuses = [];
+  function record(history, time, seenCount = Object.keys(history.seenIds).length) {
+    const count = { ...(history ? counts(history) : { issueCount: 0, threadCount: 0, pendingCount: 0 }), seenCount };
+    for (const [key, value] of Object.entries(count)) totals[key] += value;
+    if (time && (lastSeenAt === null || Date.parse(time) > Date.parse(lastSeenAt))) lastSeenAt = time;
+    return count;
+  }
+  for (const [id, row] of Object.entries(state.sources ?? {})) {
+    sourceStatuses.push({ sourceId: redact(id), name: redact(row.name), lastSeenAt: row.lastSeenAt ?? null,
+      initialFrom: row.initialFrom ?? null, ...record(row, row.lastSeenAt) });
+  }
+  for (const row of Object.values(state.directSources ?? {})) record(row.business, row.lastSeenAt, row.seenCount);
+  return { ...totals, lastSeenAt, sourceStatuses };
 }
 
 export function summarizeRun({ dryRun, results }) {
@@ -351,7 +365,7 @@ export async function createPipelineService({ path, home, getDeviceId, log = con
       const state = await stateFor(structuredClone(pipeline), await stateFile());
       if (statusRevision !== revision) throw failure(409, '流水线设置已变更，请刷新状态');
       const redact = configRedactor(pipeline, config.gateway, env);
-      const { lastSeenAt, sourceStatuses, seenCount, issueCount, threadCount, pendingCount } = stateStats(state);
+      const { lastSeenAt, sourceStatuses, seenCount, issueCount, threadCount, pendingCount } = stateStats(state, redact);
       return { enabled: enabled(pipeline), pipelineId, scheduled: enabled(pipeline) && timer !== undefined && isScheduler(), running: activePipelineId === pipelineId,
         lastSeenAt, sourceStatuses, seen: seenCount, issues: issueCount, threads: threadCount, pending: pendingCount > 0,
         lastRun: redact(state.lastRun ?? null), lastRunAt: state.lastRun?.startedAt ?? null, lastRunOk: state.lastRun?.ok ?? null,

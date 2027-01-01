@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises';
 import { basename, dirname, join, relative, sep } from 'node:path';
-import { expandPath, fingerprint, PipelineError, plainObject } from './core.mjs';
+import { expandPath, fingerprint, PipelineError, plainObject, safeId } from './core.mjs';
 import { validInvestigation } from './investigations.mjs';
 
 // Keys owned by the engine; adapters may only add their own scalar fields.
@@ -74,16 +74,28 @@ export async function readState(dir) {
   throw new PipelineError('state.json 损坏或版本不兼容');
 }
 
-const validTime = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value));
+export const validTime = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value));
+export const validSourceId = (id) => typeof id === 'string' && safeId.test(id) && !['__proto__', 'constructor', 'prototype'].includes(id);
+const digest = /^[a-f0-9]{64}$/;
+export const directSourceKey = (id) => fingerprint('direct:' + id);
 const validHistory = (value) => plainObject(value) && ['seenIds', 'issues', 'threads'].every((key) => plainObject(value[key])) &&
   ['lastSeenAt', 'initialFrom'].every((key) => value[key] == null || validTime(value[key])) &&
   (value.pending == null || plainObject(value.pending));
-const emptyHistory = () => ({ lastSeenAt: null, seenIds: {}, issues: {}, threads: {}, pending: null });
+const validDirectState = (state) => plainObject(state) && Object.entries(state).every(([key, row]) =>
+  digest.test(key) && plainObject(row) && Object.keys(row).every((key) => ['connectedAt', 'lastSeenAt', 'seenCount', 'boundaryIds', 'business'].includes(key)) &&
+  validTime(row.connectedAt) && (row.lastSeenAt === null || (validTime(row.lastSeenAt) && Date.parse(row.lastSeenAt) >= Date.parse(row.connectedAt))) &&
+  Number.isSafeInteger(row.seenCount) && row.seenCount >= 0 &&
+  Array.isArray(row.boundaryIds) && row.boundaryIds.every((id) => typeof id === 'string' && digest.test(id)) &&
+  (row.business === undefined || validHistory(row.business)));
+export const emptyHistory = () => ({ lastSeenAt: null, seenIds: {}, issues: {}, threads: {}, pending: null });
 
 export function pipelineState(state, id) {
   if (Object.hasOwn(state.pipelines, id)) {
     const value = state.pipelines[id];
-    if (!validHistory(value) ||
+    if (!validHistory(value) || (value.sources !== undefined && (!plainObject(value.sources) ||
+          !Object.entries(value.sources).every(([id, row]) => validSourceId(id) && validHistory(row) && typeof row.name === 'string' &&
+            (row.legacyBatchKeys === undefined || typeof row.legacyBatchKeys === 'boolean')))) ||
+        (value.directSources !== undefined && !validDirectState(value.directSources)) ||
         (value.pendingInvestigations !== undefined && (!plainObject(value.pendingInvestigations) ||
           !Object.entries(value.pendingInvestigations).every(([key, row]) => validInvestigation(key, row)))) ||
         (value.lastRun !== undefined && (!plainObject(value.lastRun) || !validTime(value.lastRun.startedAt) ||
@@ -106,17 +118,26 @@ export function stateBinding(pipeline, identity, target, home) {
 
 export async function assertStateOwner(state, pipeline, adapter, target, home) {
   const binding = stateBinding(pipeline, adapter.identity, target, home);
-  if (state.sources !== undefined || state.directSources !== undefined ||
-      (state.binding !== undefined ? state.binding !== binding : hasHistory(state))) {
+  if (state.binding !== undefined ? state.binding !== binding :
+      hasHistory(state) || state.sources !== undefined || state.directSources !== undefined) {
     throw new PipelineError('流水线历史状态归属与当前配置不匹配');
   }
   await adapter.validateState?.(structuredClone(state));
   return binding;
 }
 
-function hasHistory(state) {
+export function hasHistory(state) {
   return Object.keys(state.pendingInvestigations ?? {}).length > 0 || state.lastSeenAt != null || state.initialFrom != null || state.pending != null ||
-      ['seenIds', 'issues', 'threads'].some((key) => Object.keys(state[key]).length > 0);
+    Object.keys(state.sources ?? {}).length > 0 || Object.keys(state.directSources ?? {}).length > 0 ||
+    ['seenIds', 'issues', 'threads'].some((key) => Object.keys(state[key]).length > 0);
+}
+
+export function moveLegacySource(state, id, name) {
+  const { lastSeenAt, initialFrom, seenIds, issues, threads, pending } = state;
+  state.sources = { ...state.sources, [id]: { name, legacyBatchKeys: true, lastSeenAt: lastSeenAt ?? null,
+    initialFrom: initialFrom ?? null, seenIds, issues, threads, pending: pending ?? null } };
+  Object.assign(state, emptyHistory());
+  delete state.initialFrom;
 }
 
 export function saveState(dir, state) {
