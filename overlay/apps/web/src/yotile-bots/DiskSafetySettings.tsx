@@ -1,8 +1,6 @@
 import { type ReactNode, useState } from "react";
-import { SettingsDisclosure } from "./SettingsDisclosure";
 import { useSettingsSearchTarget } from "~/components/settings/settingsLayout";
 import { Button } from "~/components/ui/button";
-import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
 import {
   AlertDialog,
@@ -20,7 +18,6 @@ import type {
   CleanupAction,
   CleanupCandidate,
   CleanupItem,
-  CleanupSettings,
   CleanupStatus,
 } from "./diskSafetyClient";
 import { canApproveCleanup, cleanupIssueLabel, cleanupReasonLabel } from "./diskSafetyPresentation";
@@ -48,6 +45,7 @@ function CandidateDetails({ candidate }: { candidate: CleanupCandidate }) {
     threads: text("Thread Closure Status", "线程结单状态"),
     reverseDependencies: text("Git Reverse Dependencies", "Git 反向依赖"),
     recovery: text("Rollback Points and Schema", "回滚点与 Schema"),
+    artifact: text("Rebuild Evidence", "重建证据"),
   } as const;
   return (
     <details className="space-y-2">
@@ -72,116 +70,6 @@ function CandidateDetails({ candidate }: { candidate: CleanupCandidate }) {
         })}
       </dl>
     </details>
-  );
-}
-
-function CleanupOptions({
-  status,
-  disabled,
-  save,
-}: {
-  status: CleanupStatus;
-  disabled: boolean;
-  save: (settings: CleanupSettings) => void;
-}) {
-  const { text } = useYotileText();
-  const { settings, projects, available } = status;
-  const [batchLimit, setBatchLimit] = useState(String(settings.batchLimit));
-  const limit = Number(batchLimit);
-  return (
-    <div className="space-y-3">
-      <p className="text-xs text-muted-foreground">
-        {text("Hot backups retained · ", "热备保留份数 · ")}
-        {status.recovery?.keep ?? 14}
-      </p>
-      {status.recovery && (
-        <p className="text-xs text-muted-foreground">
-          {text(
-            `Existing hot backups: ${status.recovery.count} total, ${status.recovery.usableCount} passed restore-point checks.`,
-            `现有热备 ${status.recovery.count} 份，其中 ${status.recovery.usableCount} 份通过恢复点检查。`,
-          )}
-        </p>
-      )}
-      <fieldset disabled={disabled || !available} className="space-y-2">
-        <legend className="mb-2 text-sm font-medium">
-          {text("Automatic Cleanup by Project", "按项目自动回收")}
-        </legend>
-        {projects.length === 0 && (
-          <p className="text-xs text-muted-foreground">
-            {text("No verified local projects yet.", "暂无已核验的本机项目。")}
-          </p>
-        )}
-        {projects.map((project) => (
-          <label
-            key={project.projectId}
-            className="flex items-center justify-between gap-3 text-xs"
-          >
-            <span className="min-w-0 wrap-anywhere">
-              {project.path}
-              {!project.eligible && text(" (unavailable)", "（不可用）")}
-            </span>
-            <Switch
-              size="sm"
-              checked={settings.projects.includes(project.projectId)}
-              disabled={disabled || !available || !project.eligible}
-              onCheckedChange={(checked) =>
-                save({
-                  ...settings,
-                  projects: checked
-                    ? [...settings.projects, project.projectId]
-                    : settings.projects.filter((id) => id !== project.projectId),
-                })
-              }
-            />
-          </label>
-        ))}
-      </fieldset>
-      <form
-        className="flex flex-wrap items-end gap-2"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (
-            !disabled &&
-            available &&
-            Number.isSafeInteger(limit) &&
-            limit > 0 &&
-            limit <= 50 &&
-            limit !== settings.batchLimit
-          ) {
-            save({ ...settings, batchLimit: limit });
-          }
-        }}
-      >
-        <label className="space-y-1 text-xs font-medium">
-          {text("Automatic Cleanup Limit per Run (1–50 items)", "单次自动回收上限（1–50 项）")}
-          <Input
-            type="number"
-            min={1}
-            max={50}
-            step={1}
-            value={batchLimit}
-            disabled={disabled || !available}
-            onChange={(event) => setBatchLimit(event.currentTarget.value)}
-            className="w-28"
-          />
-        </label>
-        <Button
-          type="submit"
-          variant="outline"
-          size="sm"
-          disabled={
-            disabled ||
-            !available ||
-            !Number.isSafeInteger(limit) ||
-            limit < 1 ||
-            limit > 50 ||
-            limit === settings.batchLimit
-          }
-        >
-          {text("Save Limit", "保存上限")}
-        </Button>
-      </form>
-    </div>
   );
 }
 
@@ -245,18 +133,6 @@ export function DiskSafetySettings({
     }
   }
 
-  function saveSettings(settings: CleanupSettings) {
-    void apply({ type: "settings", body: { ...settings, confirmed: true } });
-  }
-  const options = status && (
-    <CleanupOptions
-      key={status.host + ":" + status.settings.batchLimit}
-      status={status}
-      disabled={disabled}
-      save={saveSettings}
-    />
-  );
-
   async function approve() {
     setOperationError(undefined);
     setProgress({ done: 0, total: checked.length });
@@ -303,7 +179,9 @@ export function DiskSafetySettings({
         aria-label={text("Auto-quarantine", "自动回收总开关")}
         checked={status.settings.enabled}
         disabled={disabled || (!status.available && !status.settings.enabled)}
-        onCheckedChange={(enabled) => saveSettings({ ...status.settings, enabled })}
+        onCheckedChange={(enabled) =>
+          void apply({ type: "settings", body: { enabled, confirmed: true } })
+        }
       />
     </div>
   );
@@ -377,7 +255,20 @@ export function DiskSafetySettings({
             </ul>
           )}
           {!compact && autoQuarantine}
-          {!compact && options}
+          {status.recovery && (
+            <div className="space-y-1 text-xs text-muted-foreground">
+              <p>
+                {text("Hot backups retained · ", "热备保留份数 · ")}
+                {status.recovery.keep}
+              </p>
+              <p>
+                {text(
+                  `Existing hot backups: ${status.recovery.count} total, ${status.recovery.usableCount} passed restore-point checks.`,
+                  `现有热备 ${status.recovery.count} 份，其中 ${status.recovery.usableCount} 份通过恢复点检查。`,
+                )}
+              </p>
+            </div>
+          )}
           <section
             aria-label={text("Cleanup Review", "清理审核")}
             className="space-y-2 border-t border-border/60 pt-3"
@@ -599,11 +490,6 @@ export function DiskSafetySettings({
         </>
       )}
       {scanSettings}
-      {compact && options && (
-        <SettingsDisclosure title={text("Automatic Cleanup Options", "自动回收选项")}>
-          {options}
-        </SettingsDisclosure>
-      )}
       <AlertDialog
         open={release !== undefined}
         onOpenChange={(open) => {

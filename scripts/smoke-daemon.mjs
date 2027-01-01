@@ -3736,7 +3736,7 @@ test("maintenance status and trigger require a live local device signature", asy
   assert.equal(cleanupStatus.available, false);
   assert.equal(cleanupStatus.settings.enabled, false);
   assert.deepEqual(cleanupStatus.candidates, []);
-  await signed("POST", cleanupPath + "/settings", { enabled: true, projects: [], batchLimit: 1, confirmed: true }, 503);
+  await signed("POST", cleanupPath + "/settings", { enabled: true, confirmed: true }, 503);
   assert.deepEqual(await signed("GET", statusPath), { enabled: false, running: false, nextRunAt: null, lastRun: null,
     canCleanLogs: true, activeRunId: null, reportVersion: null, reportScan: null, stateError: null });
   await signed("POST", runPath, undefined, 409);
@@ -4073,7 +4073,7 @@ test("cleanup rejects Hub relay, honors an explicit local Owner, and disables it
     assert.equal(response.status, expected, data.error);
     return data;
   }
-  const settings = { enabled: false, projects: [], batchLimit: 5, confirmed: true };
+  const settings = { enabled: false, confirmed: true };
   let daemon = await start("");
   for (const identity of [owner, other]) assert.equal((await signed(daemon, identity, "GET")).canManageHost, true);
   await signed(daemon, remote, "POST", "/settings", settings, 403);
@@ -4128,7 +4128,7 @@ async function cleanupFixture(t) {
   const data = { now: Date.UTC(2026, 11, 31), checks: [], owner, safe: true, level: "green" };
   async function candidate(kind = "worktree", file = tree) {
     const stat = await fs.lstat(file, { bigint: true });
-    return { kind, projectId, path: file, grade: data.level, approvable: data.level === "yellow",
+    return { kind, projectId: kind === "backup" ? null : projectId, path: file, grade: data.level, approvable: data.level === "yellow",
       identity: { host, path: file, dev: String(stat.dev), ino: String(stat.ino), head: kind === "backup" ? null : head, digest } };
   }
   const options = { home, host, now: () => data.now, authorizeOwner: (actor) => actor === data.owner,
@@ -4147,7 +4147,7 @@ async function cleanupFixture(t) {
     return instance;
   };
   const service = open();
-  const settings = { enabled: true, projects: [projectId], batchLimit: 2 };
+  const settings = { enabled: true };
   const location = (item) => path.join(home, ".yotile/cleanup/quarantine", item.id, path.basename(item.asset.path));
   return { data, service, settings, open, owner, candidate, location, tree, repository, home, options };
 }
@@ -4157,7 +4157,6 @@ test("PM-087: cleanup persists worktree quarantine, refuses overwrite and rechec
   const asset = await candidate();
   await service.run([asset]);
   assert.equal(data.checks.length, 0);
-  assert.throws(() => service.updateSettings({ ...settings, projects: ["another-project"] }, owner), { status: 400 });
   service.updateSettings(settings, owner);
   await service.run([{ ...asset, grade: "yellow" }, { ...asset, grade: "red" }]);
   assert.equal(data.checks.length, 0);
@@ -4221,7 +4220,7 @@ for (const change of ["untracked", "modified", "locked", "digest", "unsafe", "re
   });
 }
 
-test("PM-087: cleanup batch fuse, exclusive lease and switch withdrawal during recheck", async (t) => {
+test("PM-087: cleanup keeps an exclusive lease and stops when switched off during recheck", async (t) => {
   const { data, service, settings, open, owner, candidate, tree } = await cleanupFixture(t);
   const candidates = [];
   for (const name of ["node_modules", "dist"]) {
@@ -4229,10 +4228,6 @@ test("PM-087: cleanup batch fuse, exclusive lease and switch withdrawal during r
     await fs.mkdir(file);
     candidates.push(await candidate("artifact", file));
   }
-  service.updateSettings({ ...settings, batchLimit: 1 }, owner);
-  await service.run(candidates);
-  assert.equal(data.checks.length, 0);
-  assert.equal(service.status().items.length, 0);
   service.updateSettings(settings, owner);
   const other = open();
   data.beforeCheck = async () => {
@@ -4268,21 +4263,6 @@ test("PM-087: cleanup requires a live Owner, safe yellow evidence and an unexpir
   data.level = "green";
   await service.release(item.id, owner, true);
   assert.equal(service.status().items[0].state, "purged");
-});
-
-test("PM-091: shrinking the cleanup batch limit during inspection stops all remaining moves", async (t) => {
-  const { data, service, settings, owner, candidate, tree } = await cleanupFixture(t);
-  const candidates = [];
-  for (const name of ["node_modules", "dist"]) {
-    const file = path.join(tree, name);
-    await fs.mkdir(file);
-    candidates.push(await candidate("artifact", file));
-  }
-  service.updateSettings(settings, owner);
-  data.beforeCheck = () => service.updateSettings({ ...settings, batchLimit: 1 }, owner);
-  assert.match((await service.run(candidates)).reason, /熔断/);
-  assert.equal(data.checks.length, 1);
-  for (const { path: file } of candidates) assert.ok((await fs.stat(file)).isDirectory());
 });
 
 test("PM-091: a reviewed worktree can be restored after a blocked release and changed merge evidence", async (t) => {
@@ -4354,17 +4334,35 @@ test("PM-087: cleanup worktree release uses the registered repository and leaves
   await assert.rejects(fs.stat(location(item)), { code: "ENOENT" });
 });
 
-test("PM-087: cleanup settings follow the Owner that authorized automation", async (t) => {
-  const { data, service, settings, owner, candidate, tree } = await cleanupFixture(t);
+test("legacy enabled cleanup settings ignore empty project lists and batch limits but still follow the enabling Owner", async (t) => {
+  const { data, service, settings, owner, candidate, tree, home, open } = await cleanupFixture(t);
   service.updateSettings(settings, owner);
-  data.owner = "replacement-owner";
-  assert.equal(service.status().settings.enabled, false);
-  await service.run([await candidate()]);
-  assert.equal(data.checks.length, 0);
-  assert.ok((await fs.stat(tree)).isDirectory());
-  service.updateSettings(settings, data.owner);
-  await service.run([await candidate()]);
-  assert.equal(service.status().items[0].state, "quarantined");
+  service.close();
+  const db = new DatabaseSync(path.join(home, ".yotile/cleanup/lifecycle.sqlite"));
+  db.prepare("UPDATE metadata SET value=? WHERE key='settings'").run(JSON.stringify({ enabled: true, projects: [], batchLimit: 5, actor: owner }));
+  db.close();
+  const restarted = open();
+  assert.deepEqual(restarted.status().settings, { enabled: true });
+  const candidates = [];
+  for (let i = 0; i < 7; i++) {
+    const file = path.join(tree, "packages", String(i), "dist");
+    await fs.mkdir(file, { recursive: true });
+    candidates.push(await candidate("artifact", file));
+  }
+  data.beforeCheck = () => {
+    if (data.checks.length === 7) data.owner = "replacement-owner";
+  };
+  await restarted.run(candidates);
+  assert.equal(restarted.status().items.filter(({ state }) => state === "quarantined").length, 6);
+  assert.ok((await fs.stat(candidates[6].path)).isDirectory());
+  assert.deepEqual(restarted.status().settings, { enabled: false });
+  const checks = data.checks.length;
+  data.now += 48 * 3_600_000;
+  await restarted.run();
+  assert.equal(data.checks.length, checks);
+  restarted.updateSettings(settings, data.owner);
+  await restarted.run();
+  assert.equal(restarted.status().items.filter(({ state }) => state === "purged").length, 6);
 });
 
 test("PM-087: cleanup cannot be enabled before the first evidence report", async (t) => {
@@ -4378,7 +4376,7 @@ test("PM-087: cleanup cannot be enabled before the first evidence report", async
     authorizeAutomation: () => true, collect: () => promise,
     inspect: async () => assert.fail("there are no candidates") });
   t.after(() => service.close());
-  const settings = { enabled: true, projects: [], batchLimit: 1, confirmed: true };
+  const settings = { enabled: true, confirmed: true };
   assert.equal(service.status(true).available, false);
   await assert.rejects(service.action("settings", settings, owner), { status: 503 });
   assert.deepEqual(await service.action("settings", { ...settings, enabled: false }, owner), { ok: true });
@@ -4386,5 +4384,5 @@ test("PM-087: cleanup cannot be enabled before the first evidence report", async
   await delay(0);
   assert.equal(service.status(true).available, true);
   assert.deepEqual(service.status(true).projects, [project]);
-  assert.deepEqual(await service.action("settings", { ...settings, projects: [project.projectId] }, owner), { ok: true });
+  assert.deepEqual(await service.action("settings", settings, owner), { ok: true });
 });
