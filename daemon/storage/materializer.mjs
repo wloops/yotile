@@ -53,7 +53,7 @@ export function writeTree(root, docs, { fileMode = 0o600 } = {}) {
   return written;
 }
 
-export function replaceDirectory(destination, populate, { owns = () => false } = {}) {
+function directoryReplacement(destination, owns) {
   destination = path.resolve(destination);
   const parent = path.dirname(destination);
   fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
@@ -62,19 +62,45 @@ export function replaceDirectory(destination, populate, { owns = () => false } =
   if (recoverable) {
     if (!recoverable.isDirectory() || !owns(previous)) throw storageError(409, "Snapshot recovery directory is not managed");
     if (!fs.existsSync(destination)) fs.renameSync(previous, destination);
-    else if (fs.lstatSync(destination).isDirectory() && owns(destination)) fs.rmSync(previous, { recursive: true, force: true });
-    else throw storageError(409, "Snapshot destination changed during recovery");
+    else if (!fs.lstatSync(destination).isDirectory() || !owns(destination))
+      throw storageError(409, "Snapshot destination changed during recovery");
   }
   const stat = fs.lstatSync(destination, { throwIfNoEntry: false });
   if (stat && (!stat.isDirectory() || !owns(destination))) throw storageError(409, "Destination is not a managed directory");
   const staging = fs.mkdtempSync(path.join(parent, ".yotile-stage-"));
-  try {
-    populate(staging, destination);
+  function commit() {
+    const now = fs.lstatSync(destination, { throwIfNoEntry: false });
+    if (now?.ino !== stat?.ino || now?.dev !== stat?.dev || fs.lstatSync(previous, { throwIfNoEntry: false }))
+      throw storageError(409, "Snapshot destination changed during export");
     if (stat) fs.renameSync(destination, previous);
     try { fs.renameSync(staging, destination); }
     catch (error) { if (stat) fs.renameSync(previous, destination); throw error; }
-    fs.rmSync(previous, { recursive: true, force: true });
-  } finally { fs.rmSync(staging, { recursive: true, force: true }); }
+  }
+  return { destination, previous, staging, removePrevious: Boolean(recoverable && fs.existsSync(previous)), commit };
+}
+
+export function replaceDirectory(destination, populate, { owns = () => false } = {}) {
+  const stage = directoryReplacement(destination, owns);
+  const remove = (dir) => fs.rmSync(dir, { recursive: true, force: true });
+  try {
+    if (stage.removePrevious) remove(stage.previous);
+    populate(stage.staging, stage.destination);
+    stage.commit();
+    remove(stage.previous);
+  } finally { remove(stage.staging); }
+}
+
+export async function replaceDirectoryAsync(destination, populate, { owns, beforeCommit }) {
+  const stage = directoryReplacement(destination, owns);
+  const remove = (dir) => fs.promises.rm(dir, { recursive: true, force: true });
+  try {
+    if (stage.removePrevious) await remove(stage.previous);
+    const result = await populate(stage.staging, stage.destination);
+    beforeCommit();
+    stage.commit();
+    await remove(stage.previous);
+    return result;
+  } finally { await remove(stage.staging); }
 }
 
 const manifestName = ".yotile-projection.json";

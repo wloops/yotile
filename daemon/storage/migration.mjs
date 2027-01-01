@@ -148,23 +148,33 @@ export function assertSnapshotDestination(outDir, { preserveGit } = {}) {
   return Boolean(info);
 }
 
-export function exportSnapshot(repo, outDir, { preserveGit = false } = {}) {
-  if (repo.filename !== ":memory:") assertDisjoint(repo.filename, outDir);
-  const { revision, documents } = repo.snapshot();
-  const manifest = snapshotManifest(revision, documents);
-  const options = { preserveGit };
-  assertSnapshotDestination(outDir, options);
-  replaceDirectory(outDir, (staging, previous) => {
-    if (assertSnapshotDestination(previous, options)) {
-      const git = path.join(previous, ".git");
-      fs.cpSync(git, path.join(staging, ".git"), { recursive: true, verbatimSymlinks: true });
-    }
-    writeTree(staging, documents, { fileMode: 0o400 });
-    fs.writeFileSync(path.join(staging, ".yotile-snapshot.json"), JSON.stringify(manifest) + "\n", { mode: 0o400, flag: "wx" });
-  }, { owns(dir) {
-    assertSnapshotDestination(dir, options);
+export function snapshotDestination(outDir, { preserveGit }) {
+  assertSnapshotDestination(outDir, { preserveGit });
+  return { owns(dir) {
+    assertSnapshotDestination(dir, { preserveGit });
     return fs.existsSync(path.join(dir, ".yotile-snapshot.json")) ||
       fs.readdirSync(dir).every((name) => preserveGit === true && name === ".git");
-  } });
+  } };
+}
+
+export function populateSnapshot(repo, staging, previous, options) {
+  const { revision, documents } = repo.snapshot();
+  const manifest = snapshotManifest(revision, documents);
+  if (assertSnapshotDestination(previous, options)) {
+    const git = path.join(previous, ".git");
+    fs.cpSync(git, path.join(staging, ".git"), { recursive: true, verbatimSymlinks: true });
+  }
+  writeTree(staging, documents, { fileMode: 0o400 });
+  fs.writeFileSync(path.join(staging, ".yotile-snapshot.json"), JSON.stringify(manifest) + "\n", { mode: 0o400, flag: "wx" });
+  return manifest;
+}
+
+export function exportSnapshot(repo, outDir, { preserveGit = false } = {}) {
+  if (repo.filename !== ":memory:") assertDisjoint(repo.filename, outDir);
+  const options = { preserveGit };
+  let manifest;
+  replaceDirectory(outDir, (staging, previous) => {
+    manifest = populateSnapshot(repo, staging, previous, options);
+  }, snapshotDestination(outDir, options));
   return manifest;
 }
