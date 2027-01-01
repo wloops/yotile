@@ -222,6 +222,10 @@ export class SQLiteAdapter {
     return this.#db.prepare(query + " AND environment_id = ?" + order).all(hostId, botId, environmentId);
   }
 
+  hostThreadFocuses(hostId) {
+    return this.#db.prepare("SELECT * FROM bot_thread_focus WHERE host_id = ? ORDER BY bot_id, environment_id, thread_id").all(hostId);
+  }
+
   deliveryRuns({ projectIds, botId, stage }) {
     if (!projectIds.length) return [];
     const filters = ["project_id IN (SELECT value FROM json_each(?))"];

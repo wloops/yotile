@@ -8,6 +8,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { SQLiteAdapter } from "../daemon/storage/sqlite-adapter.mjs";
 import { Repository, jsonDocument } from "../daemon/storage/repository.mjs";
+import { mergeHostContext } from "../daemon/host-context-mirror.mjs";
 
 import { directory, start, until, call, success, pair, issue, git, nativeThreads, nativeWorkspace } from "./fixtures/hub-v2.mjs";
 
@@ -42,7 +43,31 @@ async function eventStream(url, authorization) {
   return { revisions, async close() { controller.abort(); await reading; } };
 }
 
-test("Hub and Agent authenticate, mirror writes and events, fail closed offline and reconnect", async (t) => {
+test("host context merges reject stale full responses and never clear offline blocks through focus writes", () => {
+  const key = "a".repeat(64), botId = randomUUID(), environmentId = "agent", threadId = "main";
+  const focusTarget = { bot_id: botId, environment_id: environmentId };
+  const row = (mode, version) => ({ bot_id: botId, host_id: "hub-device", environment_id: environmentId, thread_id: threadId,
+    mode, project_id: null, version, updated_at: 1, updated_by: "fixture" });
+  const snapshot = (complete, revision, scope, focuses, extra = {}) => ({ complete, revision, key, focusTarget,
+    contextV1: { version: 1, threads: { [key]: { scope } }, scopes: { [key]: scope } }, threadFocuses: focuses, ...extra });
+  const initial = mergeHostContext({}, snapshot(true, 1, "old", [row("auto", 0)]));
+  const targeted = mergeHostContext(initial, snapshot(false, 2, "new", [row("none", 1)], { settled: true }));
+  assert.equal(targeted.hubThreadFocuses[0].mode, "none");
+  assert.equal(targeted.contextV1.scopes[key], "new");
+  assert.equal(mergeHostContext(targeted, snapshot(true, 1, "old", [row("auto", 0)])), null);
+  assert.equal(targeted.hubThreadFocuses[0].mode, "none");
+
+  const offline = { ...targeted, hubContextDirty: [key], contextV1: { version: 1,
+    threads: { [key]: { scope: "offline" } }, scopes: { [key]: "offline" } } };
+  const focused = mergeHostContext(offline, snapshot(false, 3, "hub", [row("project", 2)]));
+  assert.deepEqual(focused.hubContextDirty, [key]);
+  assert.equal(focused.contextV1.scopes[key], "offline");
+  const blocked = mergeHostContext(focused, snapshot(false, 4, null, [row("project", 2)]));
+  assert.equal(blocked.contextV1.scopes[key], null);
+  assert.deepEqual(blocked.hubContextDirty, []);
+});
+
+test("Hub and Agent authenticate, mirror writes and events, allow local turns offline, fail controlled writes closed and reconnect", async (t) => {
   const fixture = directory(t);
   const hub = await start(fixture, "hub", "hub", { YOTILE_BOTS_HUB_HOSTS: "hub.test" });
   const device = issue(hub.filename, "Agent fixture");
@@ -145,6 +170,14 @@ test("Hub and Agent authenticate, mirror writes and events, fail closed offline 
   await until(() => fs.readFileSync(path.join(agent.bots, owner.id, "bot.json"), "utf8").includes("Live SSE rename"));
   await stream.close();
   await hub.stop();
+  const offlineTurn = await localAgent("POST", bot + "/turn", { ...binding, contextVersion: 1, contextEpoch: "offline-local", query: "Offline local chat", messageId: randomUUID() });
+  assert.ok(offlineTurn.context.deliveryId);
+  assert.equal(offlineTurn.context.daemonReceipt, undefined);
+  assert.equal(offlineTurn.readOnly, true);
+  assert.equal((await call(agent.url, "POST", bot + "/turn", { ...binding, contextVersion: 1 })).status, 401);
+  assert.equal((await localAgent("POST", "/bots/context/ack", { botId: owner.id, deliveryId: offlineTurn.context.deliveryId })).acknowledged, true);
+  assert.equal((await localAgent("POST", bot + "/turn", { ...binding, remote: true, contextVersion: 1 }, 503)).code, "HUB_OFFLINE_READ_ONLY");
+  const reconnectAck = await localAgent("POST", bot + "/turn", { ...binding, contextVersion: 1, contextEpoch: "offline-reconnect", query: "ACK after reconnect", messageId: randomUUID() });
   const offline = await localAgent("GET", bot + "/memory/state");
   assert.equal(offline.content, "离线只读检索 Walnut");
   assert.equal(offline.degraded, true);
@@ -152,6 +185,7 @@ test("Hub and Agent authenticate, mirror writes and events, fail closed offline 
   assert.equal((await localAgent("PUT", bot + "/memory/state", { content: "Offline attempt" }, 503)).code, "HUB_OFFLINE_READ_ONLY");
   const restored = await start(fixture, "hub", "hub", { YOTILE_BOTS_PORT: new URL(hub.url).port });
   await until(async () => !(await localAgent("GET", "/bots/storage/status")).degraded);
+  assert.equal((await localAgent("POST", "/bots/context/ack", { botId: owner.id, deliveryId: reconnectAck.context.deliveryId })).acknowledged, true);
   await localAgent("PUT", bot + "/memory/state", { content: "Reconnected", revision: state.revision });
   assert.equal((await localHub("GET", bot + "/memory/state")).content, "Reconnected");
   const tokenCLI = spawnSync(process.execPath, [new URL("./hub-device.mjs", import.meta.url).pathname, "list", "--db-path", restored.filename], { encoding: "utf8" });
@@ -163,6 +197,85 @@ test("Hub and Agent authenticate, mirror writes and events, fail closed offline 
   repo.close();
   assert.equal((await call(restored.url, "GET", "/hub/v1/health", undefined, device.header)).status, 401);
   assert.equal((await localAgent("PUT", bot + "/memory/state", { content: "Revoked attempt" }, 503)).code, "HUB_OFFLINE_READ_ONLY");
+});
+
+test("local turn fallback reuses a verified proof on relay loss and Hub read-only races", async (t) => {
+  const fixture = directory(t);
+  const binding = { environmentId: "agent", projectId: "native-agent", threadId: "private-agent" };
+  const hub = await start(fixture, "hub", "hub");
+  const device = issue(hub.filename, "Race fixture");
+  const signHub = await pair(hub.url);
+  const { id } = await signHub("POST", "/bots", { name: "Race", environmentId: "agent" }, 201);
+  const bot = "/bots/" + id;
+  let mode = null;
+  const proxy = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks);
+      let delegated;
+      try { delegated = JSON.parse(raw.toString()); } catch { /* GET requests have no body. */ }
+      if (mode && delegated?.request?.url?.endsWith("/turn")) {
+        if (mode === "drop") return req.socket.destroy();
+        res.writeHead(403, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ error: "Hub device is read-only", code: "HUB_DEVICE_READ_ONLY" }));
+      }
+      const upstream = http.request(hub.url + req.url, { method: req.method, headers: req.headers }, (response) => {
+        res.writeHead(response.statusCode, response.headers);
+        response.pipe(res);
+      });
+      upstream.on("error", () => req.socket.destroy());
+      upstream.end(raw);
+    });
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  t.after(() => { proxy.closeAllConnections(); return new Promise((resolve) => proxy.close(resolve)); });
+  const proxyUrl = "http://127.0.0.1:" + proxy.address().port;
+  const agent = await start(fixture, "agent", "agent", { ...nativeThreads(fixture, "agent", "agent", [binding]),
+    YOTILE_BOTS_HUB_URL: proxyUrl, YOTILE_BOTS_HUB_TOKEN: device.token });
+  const signAgent = await pair(agent.url);
+  nativeWorkspace(agent, binding.projectId, id);
+  await signAgent("PATCH", bot, { ...binding, revision: (await signAgent("GET", bot)).revision });
+  const turn = (change = {}, status = 200) => signAgent("POST", bot + "/turn", { ...binding, contextVersion: 1,
+    contextEpoch: "race", messageId: randomUUID(), ...change }, status);
+  mode = "drop";
+  const dropped = await turn();
+  assert.equal(dropped.context.daemonReceipt, undefined);
+  mode = null;
+  assert.equal((await signAgent("POST", "/bots/context/ack", { botId: id, deliveryId: dropped.context.deliveryId })).acknowledged, true);
+  mode = "read-only";
+  assert.ok((await turn()).context.deliveryId);
+  mode = "drop";
+  assert.equal((await turn({ remote: true }, 503)).code, "HUB_OFFLINE_READ_ONLY");
+  mode = null;
+});
+
+test("offline mirror survives an Agent restart only for the same Hub configuration", async (t) => {
+  const fixture = directory(t);
+  const binding = { environmentId: "agent", projectId: "native-agent", threadId: "private-agent" };
+  const hub = await start(fixture, "hub", "hub");
+  const device = issue(hub.filename, "Restart fixture");
+  const signHub = await pair(hub.url);
+  const { id } = await signHub("POST", "/bots", { name: "Restart", environmentId: "agent" }, 201);
+  const bot = "/bots/" + id;
+  const agentEnv = { ...nativeThreads(fixture, "agent", "agent", [binding]),
+    YOTILE_BOTS_HUB_URL: hub.url, YOTILE_BOTS_HUB_TOKEN: device.token };
+  const agent = await start(fixture, "agent", "agent", agentEnv);
+  const signAgent = await pair(agent.url);
+  nativeWorkspace(agent, binding.projectId, id);
+  await signAgent("PATCH", bot, { ...binding, revision: (await signAgent("GET", bot)).revision });
+  await signAgent("POST", bot + "/turn", { ...binding, contextVersion: 1, contextEpoch: "online" });
+  await agent.stop();
+  await hub.stop();
+  const restarted = await start(fixture, "agent", "agent", agentEnv);
+  const signRestarted = await pair(restarted.url);
+  assert.ok((await signRestarted("POST", bot + "/turn", { ...binding, contextVersion: 1, contextEpoch: "offline-restart" })).context.deliveryId);
+  await restarted.stop();
+  const other = issue(hub.filename, "Different configuration");
+  const switched = await start(fixture, "agent", "agent", { ...agentEnv, YOTILE_BOTS_HUB_TOKEN: other.token });
+  const signSwitched = await pair(switched.url);
+  assert.equal((await signSwitched("POST", bot + "/turn", { ...binding, contextVersion: 1 }, 503)).code, "HUB_CONTEXT_UNAVAILABLE");
 });
 
 test("thread focus follows the authenticated host across Hub and Agent, even with identical T3 IDs", async (t) => {
@@ -200,7 +313,9 @@ test("thread focus follows the authenticated host across Hub and Agent, even wit
   await remote("POST", bot + "/turn", { ...thread, remote: true, contextVersion: 1 }, 503);
   await remote("PUT", focus, { ...target, mode: "auto" });
   await remote("POST", "/bots/context/ack", { botId: id, deliveryId: pending.context.deliveryId }, 409);
+  await remote("PUT", focus, { ...target, mode: "none" });
   await hub.stop();
+  assert.equal((await turn(remote)).context.diagnostics.focus.primaryProjectId, null);
   await remote("GET", focus, undefined, 503);
   await remote("PUT", focus, { ...target, mode: "none" }, 503);
 });
@@ -314,6 +429,7 @@ test("remote turns and ACKs share the owning host's focus and V1 revocation boun
   assert.deepEqual((await signA("GET", focus)).focuses, []);
   await turn(signA, { remote: true }, 503);
   await hub.stop();
+  await turn(signB, {}, 409);
   assert.equal((await turn(signA, { remote: true }, 503)).code, "HUB_OFFLINE_READ_ONLY");
   assert.equal((await signA("PUT", focus, { ...target, mode: "none" }, 503)).code, "HUB_OFFLINE_READ_ONLY");
 });

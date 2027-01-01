@@ -382,6 +382,7 @@ export class Repository {
   }
 
   threadFocuses(hostId, botId, environmentId = null) { return this.adapter.threadFocuses(hostId, botId, environmentId); }
+  hostThreadFocuses(hostId) { return this.adapter.hostThreadFocuses(hostId); }
 
   setThreadFocus({ hostId, environmentId, threadId, botId, mode, projectId, expectedVersion, actor, authorizationRevision, verifyBinding }) {
     return this.adapter.transaction(actor, () => {

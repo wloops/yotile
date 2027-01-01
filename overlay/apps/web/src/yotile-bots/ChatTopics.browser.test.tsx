@@ -329,3 +329,73 @@ it("keeps Remember in the chat surface and confirms the selected project without
   });
   expect(sent()).toHaveLength(0);
 });
+
+it("rebuilds an expired device delivery and dispatches the recovered chat only once", async () => {
+  const recovered = threadWithHistory("device-recovery-fixture", 1);
+  using _environment = installFakeEnvironment([recovered], { acceptCommands: true });
+  const { pairLocalDevice, revokeLocalDevice } = await import("./client");
+  const oldId = crypto.randomUUID();
+  const newId = crypto.randomUUID();
+  const recoveryBot = { ...bot, threadId: recovered.id };
+  const native = globalThis.fetch;
+  const turnIdentities: string[] = [];
+  let expired = false;
+  let autoPairs = 0;
+  using _bot = stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+    if (!url.pathname.startsWith("/bots")) return native(input, init);
+    const path = url.pathname;
+    if (path === "/bots") return Response.json({ root: "/fixture", bots: [recoveryBot] });
+    if (path.endsWith("/device/challenge")) return Response.json({ nonce: crypto.randomUUID() });
+    if (path.endsWith("/device/pair")) return Response.json({ id: oldId, botIds: [bot.id] });
+    if (path.endsWith("/device/auto-pair")) {
+      autoPairs++;
+      return Response.json({ id: newId, botIds: [bot.id] });
+    }
+    if (path.endsWith("/device/session")) {
+      if (init?.method === "DELETE") return Response.json({ revoked: true });
+      return expired
+        ? Response.json({ error: "expired" }, { status: 401 })
+        : Response.json({ botIds: [bot.id] });
+    }
+    if (path.endsWith("/turn")) {
+      const identity = new Headers(init?.headers).get("Authorization")?.split(" ")[1] ?? "";
+      turnIdentities.push(identity);
+      if (identity !== newId) {
+        expired = true;
+        return Response.json({ error: "expired" }, { status: 401 });
+      }
+      return Response.json({
+        instructions: "recovered",
+        context: {
+          version: 1,
+          deliveryId: crypto.randomUUID(),
+          daemonReceipt: true,
+          blocks: ["core", "project", "working", "recall", "runtime"].map((kind) => ({
+            kind,
+            action: "replace",
+            reason: "recovery",
+            revision: kind,
+            text: "fixture " + kind,
+          })),
+        },
+      });
+    }
+    return Response.json({ rooms: [], enabled: false });
+  });
+  try {
+    await pairLocalDevice("fixture-pairing-code");
+    await refreshBots();
+    await using _app = await openApp("/" + ENVIRONMENT_ID + "/" + recovered.id);
+    const editor = page.getByTestId("composer-editor");
+    await editor.click();
+    await cdp().send("Input.insertText", { text: "恢复后只发送一次" });
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(sent()).toHaveLength(1));
+    expect(sent()[0]?.text).toContain("恢复后只发送一次");
+    expect(turnIdentities).toEqual([oldId, newId]);
+    expect(autoPairs).toBe(1);
+  } finally {
+    await revokeLocalDevice();
+  }
+});

@@ -253,3 +253,67 @@ it("switches an existing Bot credential to device proof immediately and never re
     disconnectIdentity(botId);
   }
 });
+
+it("discards a late automatic pair after revocation and never signs with it after reload", async () => {
+  const { pairLocalDevice, revokeLocalDevice, recoverDeviceForTurn } = await import("./client");
+  const { loadDeviceKey } = await import("./deviceIdentity");
+  const oldId = crypto.randomUUID();
+  let releasePair!: () => void;
+  let autoPairs = 0;
+  let authorization: string | null = null;
+  using _fetch = stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/device/challenge")) return Response.json({ nonce: crypto.randomUUID() });
+    if (path.endsWith("/device/pair")) return Response.json({ id: oldId, botIds: [botId] });
+    if (path.endsWith("/device/session")) {
+      if (init?.method === "DELETE") return Response.json({ revoked: true });
+      return Response.json({ error: "expired" }, { status: 401 });
+    }
+    if (path.endsWith("/device/auto-pair")) {
+      autoPairs++;
+      await new Promise<void>((resolve) => { releasePair = resolve; });
+      return Response.json({ id: crypto.randomUUID(), botIds: [botId] });
+    }
+    if (path.endsWith("/memory/state")) {
+      authorization = new Headers(init?.headers).get("Authorization");
+      return Response.json({ error: "revoked" }, { status: 401 });
+    }
+    throw Error("Unexpected fixture path " + path);
+  });
+  try {
+    await pairLocalDevice("fixture-pairing-code");
+    const recovering = recoverDeviceForTurn();
+    await vi.waitFor(() => expect(autoPairs).toBe(1));
+    await revokeLocalDevice();
+    releasePair();
+    await expect(recovering).resolves.toBe(false);
+    expect(await loadDeviceKey()).toBeUndefined();
+    vi.resetModules();
+    const reloaded = await import("./client");
+    await expect(reloaded.botRequest(botId, "/" + botId + "/memory/state", "PUT", { content: "blocked" })).rejects.toThrow(
+      "revoked",
+    );
+    expect(authorization).toBeNull();
+  } finally {
+    localStorage.removeItem("yotile-device:manually-revoked");
+    vi.resetModules();
+  }
+});
+
+it("keeps explicit device revocation across a page module reload", async () => {
+  localStorage.setItem("yotile-device:manually-revoked", "1");
+  let requests = 0;
+  using _fetch = stubGlobal("fetch", async () => {
+    requests++;
+    return Response.json({ id: crypto.randomUUID(), botIds: [botId] });
+  });
+  vi.resetModules();
+  try {
+    const { refreshDeviceIdentity } = await import("./client");
+    await refreshDeviceIdentity();
+    expect(requests).toBe(0);
+  } finally {
+    localStorage.removeItem("yotile-device:manually-revoked");
+    vi.resetModules();
+  }
+});

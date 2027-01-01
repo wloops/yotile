@@ -12,7 +12,9 @@ import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { localEnvironmentIdAtom } from "~/state/primaryEnvironment";
 import { environmentProjects } from "~/state/projects";
 import {
+  BotRequestError,
   botRequest,
+  recoverDeviceForTurn,
   findBotById,
   catalogLoaded,
   findBot,
@@ -123,29 +125,43 @@ export async function botTurnContext(
   message = stripHiddenBotContext(message);
   const isRemote = Boolean(options?.isRemote);
   const isSlash = /^\s*\/[a-z][\w-]*(?:\s|$)/i.test(message.text);
-  const delivery = await prepareDelivery(
-    { environmentId, threadId, botId: id, remote: isRemote },
-    options?.provider,
-    options?.freshContext || isSlash,
-  );
-  const snapshot = await botRequest<TurnSnapshot>(
-    id,
-    "/" + encodeURIComponent(id) + "/turn",
-    "POST",
-    {
-      environmentId,
-      threadId,
-      projectId,
-      workspaceRoot: options?.workspaceRoot,
-      contextVersion: 1,
-      contextEpoch: delivery.contextEpoch,
-      messageId: message.messageId,
-      ...(options?.freshContext ? { freshContext: true } : {}),
-      ...(isRemote ? { remote: true } : {}),
-      query: isSlash ? "" : message.text.slice(0, 2000),
-      ...(options?.freshContext ? { signals: { newTopic: true } } : {}),
-    },
-  );
+  async function prepare() {
+    const delivery = await prepareDelivery(
+      { environmentId, threadId, botId: id, remote: isRemote },
+      options?.provider,
+      options?.freshContext || isSlash,
+    );
+    const snapshot = await botRequest<TurnSnapshot>(
+      id,
+      "/" + encodeURIComponent(id) + "/turn",
+      "POST",
+      {
+        environmentId,
+        threadId,
+        projectId,
+        workspaceRoot: options?.workspaceRoot,
+        contextVersion: 1,
+        contextEpoch: delivery.contextEpoch,
+        messageId: message.messageId,
+        ...(options?.freshContext ? { freshContext: true } : {}),
+        ...(isRemote ? { remote: true } : {}),
+        query: isSlash ? "" : message.text.slice(0, 2000),
+        ...(options?.freshContext ? { signals: { newTopic: true } } : {}),
+      },
+    );
+    return { delivery, snapshot };
+  }
+  let prepared: Awaited<ReturnType<typeof prepare>>;
+  try {
+    prepared = await prepare();
+  } catch (error) {
+    // The first attempt never reached native send. Rebuild the whole delivery after refreshing
+    // its identity; retrying only the HTTP request would leave the assembled delivery revoked.
+    if (!(error instanceof BotRequestError) || error.status !== 401 || !(await recoverDeviceForTurn()))
+      throw error;
+    prepared = await prepare();
+  }
+  const { delivery, snapshot } = prepared;
   if (
     isRemote &&
     requiresRemoteTurnContext() &&
