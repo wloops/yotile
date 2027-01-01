@@ -537,7 +537,7 @@ export function createCleanupInspector(options = {}, { readProcesses = processRe
           (path.dirname(originalPath) === context.backupRoot ? "migration" : "upgrade"));
         if (type) asset = await inspectBackup(context, file, originalPath, type);
       }
-      const isCurrent = () => sqliteRevision(context.t3File) === context.projection.revision;
+      const isCurrent = () => projectionStillValid(context);
       if (!asset?.identity || asset.projectId !== projectId || (kind !== "backup" && !context.projects.some((project) => project.projectId === projectId && project.eligible)) || !isCurrent()) return blocked;
       const { dev, ino, head, digest: summary } = asset.identity;
       return { ...blocked, dev, ino, head, summary, level: asset.grade, safe: canApproveCleanup(asset),

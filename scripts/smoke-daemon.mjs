@@ -4240,6 +4240,88 @@ test("PM-087: cleanup keeps an exclusive lease and stops when switched off durin
   for (const asset of candidates) assert.ok((await fs.stat(asset.path)).isDirectory());
 });
 
+test("cleanup renews its live lease during a long inspection and never revives an expired lease", async (t) => {
+  const { data, open, settings, owner, candidate, tree } = await cleanupFixture(t);
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: data.now });
+  const lifecycle = open({ now: Date.now });
+  const rival = open({ now: Date.now });
+  const candidates = [];
+  for (const name of ["node_modules", "dist", ".vite"]) {
+    const file = path.join(tree, name);
+    await fs.mkdir(file);
+    candidates.push(await candidate("artifact", file));
+  }
+  lifecycle.updateSettings(settings, owner);
+  data.beforeCheck = async () => {
+    if (data.checks.length === 1) {
+      for (let minute = 0; minute < 20; minute++) t.mock.timers.tick(60_000);
+    } else if (data.checks.length === 3) {
+      t.mock.timers.setTime(Date.now() + 16 * 60_000);
+    }
+    await assert.rejects(rival.run(candidates), /正在运行/);
+  };
+  await lifecycle.run(candidates);
+  assert.deepEqual(lifecycle.status().items.map(({ state }) => state), ["needs-review", "quarantined", "quarantined"]);
+  assert.ok((await fs.stat(candidates[2].path)).isDirectory());
+});
+
+test("cleanup retries only an unchanged green source with a recorded quarantine failure", async (t) => {
+  const { data, service, settings, owner, candidate, tree, home, location, repository } = await cleanupFixture(t);
+  const asset = await candidate();
+  const backup = path.join(home, ".yotile-v2-migration-backups/fixture");
+  await fs.mkdir(backup, { recursive: true });
+  const backupAsset = await candidate("backup", backup);
+  service.updateSettings(settings, owner);
+  data.safe = false;
+  await service.run([asset, backupAsset]);
+  const [failedBackup, failed] = service.status().items;
+  assert.equal(failed.state, "needs-review");
+  assert.equal(failedBackup.state, "needs-review");
+  const nested = path.join(tree, "dist");
+  await fs.mkdir(nested);
+  const checks = data.checks.length;
+  await service.run([{ ...asset, grade: "yellow" }, { ...asset, grade: "red" },
+    { ...asset, identity: { ...asset.identity, digest: sha256("different evidence") } }, await candidate("artifact", nested), backupAsset]);
+  const displaced = tree + "-displaced";
+  await fs.rename(tree, displaced);
+  await service.run([asset]);
+  await fs.rename(displaced, tree);
+  assert.equal(data.checks.length, checks);
+  await service.run([asset]);
+  assert.equal(service.status().items.find(({ id }) => id === failed.id).state, "needs-review");
+  assert.equal(data.checks.length, checks + 1);
+  data.safe = true;
+  await service.run([asset, asset]);
+  const moved = service.status().items.find(({ id }) => id === failed.id);
+  assert.equal(moved.state, "quarantined");
+  assert.equal(data.checks.length, checks + 2);
+  await service.restore(moved.id, owner);
+  await service.run([asset]);
+  assert.equal(service.status().items.find(({ id }) => id === failed.id).state, "restored");
+  const db = new DatabaseSync(path.join(home, ".yotile/cleanup/lifecycle.sqlite"));
+  t.after(() => db.close());
+  const events = db.prepare("SELECT event FROM audit WHERE id=? ORDER BY seq").all(failed.id).map(({ event }) => event);
+  assert.equal(events.filter((event) => event === "quarantine_retried").length, 2);
+  assert.equal(events.filter((event) => event === "quarantine_blocked").length, 2);
+  assert.ok(events.includes("quarantine_completed"));
+  await assert.rejects(fs.stat(location(moved)), { code: "ENOENT" });
+
+  const other = path.join(path.dirname(tree), "release-failure");
+  git(repository, "worktree", "add", "--detach", other, "HEAD");
+  const otherAsset = await candidate("worktree", other);
+  await service.run([otherAsset]);
+  const released = service.status().items.find(({ asset }) => asset.path === other);
+  data.safe = false;
+  await assert.rejects(service.release(released.id, owner, true), { status: 409 });
+  git(repository, "worktree", "move", location(released), other);
+  data.safe = true;
+  const afterReleaseFailure = data.checks.length;
+  await service.run([otherAsset]);
+  assert.equal(data.checks.length, afterReleaseFailure);
+  assert.equal(service.status().items.find(({ id }) => id === released.id).state, "needs-review");
+  assert.ok((await fs.stat(other)).isDirectory());
+});
+
 test("PM-087: cleanup requires a live Owner, safe yellow evidence and an unexpired bound approval", async (t) => {
   const { data, service, open, owner, candidate, tree, location } = await cleanupFixture(t);
   data.level = "yellow";

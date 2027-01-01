@@ -124,12 +124,23 @@ export function createAssetLifecycle({ home, host, inspect, authorizeOwner, auth
       }
       db.prepare("INSERT OR REPLACE INTO lease VALUES(1,?,?,?)").run(token, process.pid, now() + LEASE_TTL);
     });
+    const renew = db.prepare("UPDATE lease SET expires=? WHERE singleton=1 AND token=? AND pid=? AND expires>?");
+    let heartbeatError;
     const guard = () => {
-      const lease = db.prepare("SELECT * FROM lease WHERE singleton=1").get();
-      if (lease?.token !== token || lease.expires <= now()) fail(409, "本机资产租约已失效");
+      if (heartbeatError) throw heartbeatError;
+      const at = now();
+      if (renew.run(at + LEASE_TTL, token, process.pid, at).changes !== 1) fail(409, "本机资产租约已失效");
     };
+    const heartbeat = setInterval(() => {
+      try { guard(); }
+      catch (error) { heartbeatError = error; clearInterval(heartbeat); }
+    }, LEASE_TTL / 3);
+    heartbeat.unref?.();
     try { return await work(guard); }
-    finally { db.prepare("DELETE FROM lease WHERE token=?").run(token); }
+    finally {
+      clearInterval(heartbeat);
+      db.prepare("DELETE FROM lease WHERE token=? AND pid=?").run(token, process.pid);
+    }
   }
 
   function owner(actor) {
@@ -217,6 +228,7 @@ export function createAssetLifecycle({ home, host, inspect, authorizeOwner, auth
     try {
       if (restoring && entry(destination)) fail(409, "原路径已占用，恢复已中止");
       const levels = actor ? ["green", "yellow"] : ["green"];
+      guard();
       const evidence = await verify(item, location, moving ? "source" : "quarantined", levels, restoring);
       const repository = evidence.repository ?? null;
       const checkPermission = () => {
@@ -325,26 +337,41 @@ export function createAssetLifecycle({ home, host, inspect, authorizeOwner, auth
         const recorded = items();
         const due = recorded.filter((item) => item.state === "quarantined" && projectEligible(item.asset) &&
           Number.isFinite(Date.parse(item.expiresAt)) && Date.parse(item.expiresAt) <= now());
-        const occupied = recorded.filter((item) => !["purged", "restored"].includes(item.state)).map((item) => item.asset);
+        const occupied = recorded.filter((item) => !["purged", "restored"].includes(item.state));
         const restored = recorded.filter((item) => item.state === "restored");
+        const lastEvent = db.prepare("SELECT event FROM audit WHERE id=? ORDER BY seq DESC LIMIT 1");
         const queued = [];
         for (const candidate of candidates) {
           if (candidate?.grade !== "green" || !projectEligible(candidate)) continue;
           try {
             const asset = assetFrom(candidate);
             if (restored.some((item) => sameWorktree(item.asset, asset) || isDeepStrictEqual(item.asset.identity, asset.identity))) continue;
-            if (!occupied.some((other) => overlap(other.path, asset.path))) {
-              queued.push(asset);
-              occupied.push(asset);
-            }
+            const conflicts = occupied.filter((other) => overlap(other.asset.path, asset.path));
+            if (conflicts.length === 0) queued.push({ asset });
+            else if (conflicts.length === 1) {
+              const [retry] = conflicts;
+              if (asset.kind === "backup" || retry.state !== "needs-review" || retry.pending ||
+                  !isDeepStrictEqual(retry.asset, asset) || lastEvent.get(retry.id)?.event !== "quarantine_blocked" ||
+                  queued.some(({ retry: queuedRetry }) => queuedRetry?.id === retry.id)) continue;
+              const source = entry(asset.path);
+              if (!source?.isDirectory() || String(source.dev) !== asset.identity.dev || String(source.ino) !== asset.identity.ino ||
+                  entry(quarantinePath(retry))) continue;
+              queued.push({ asset, retry });
+              continue;
+            } else continue;
+            occupied.push({ asset });
           } catch { audit(null, "candidate_skipped", "资产证据格式或路径无效"); }
         }
         for (const [entries, operation] of [[due, "release"], [queued, "quarantine"]]) {
           for (const value of entries) {
             if (!automatic()) return;
-            if (!projectEligible(value.asset ?? value)) continue;
+            if (!projectEligible(value.asset)) continue;
             guard();
-            try { await execute(operation === "release" ? value : queue(value), operation, guard); }
+            try {
+              if (value.retry) audit(value.retry.id, "quarantine_retried", "automatic");
+              const item = operation === "release" ? value : value.retry ?? queue(value.asset);
+              await execute(item, operation, guard);
+            }
             catch (error) { if (error.status !== 409) throw error; }
           }
         }

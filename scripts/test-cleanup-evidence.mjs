@@ -674,9 +674,26 @@ test("PM-094 diagnostic scan tolerates unrelated WAL writes but rejects a change
     f.db.exec("INSERT INTO unrelated VALUES ('another write')");
     return processes.readProcesses();
   } });
-  assert.equal((await inspect({ path: tree, host, projectId, kind: "worktree" })).safe, false);
+  const input = { path: tree, host, projectId, kind: "worktree" };
+  const evidence = await inspect(input);
+  assert.equal(evidence.level, "green");
+  assert.equal(evidence.safe, true);
+  assert.equal(evidence.summary, asset.identity.digest);
+  f.db.exec("INSERT INTO unrelated VALUES ('write after inspection')");
+  assert.equal(evidence.isCurrent(), true);
+  f.db.prepare("UPDATE projection_projects SET archived_at = ? WHERE project_id = ?").run(settled, projectId);
+  assert.equal(evidence.isCurrent(), false);
+  f.db.exec("UPDATE projection_projects SET archived_at = NULL");
 
-  const changed = await collect(() => f.thread("newly-opened", tree, { settledAt: null, settledOverride: "active" }));
+  const reopen = () => f.thread("newly-opened", tree, { settledAt: null, settledOverride: "active" });
+  const inspectChanged = createCleanupInspector(f.options, { readProcesses: async () => {
+    reopen();
+    return processes.readProcesses();
+  } });
+  assert.equal((await inspectChanged(input)).safe, false);
+  f.db.exec("DELETE FROM orchestration_v2_projection_threads WHERE thread_id='newly-opened';" +
+    "DELETE FROM orchestration_v2_projection_runs WHERE thread_id='newly-opened'");
+  const changed = await collect(reopen);
   assert.equal(record(changed, tree).grade, "red");
   assert.ok(reason(record(changed, tree), "local_projection_unavailable"));
   assert.deepEqual(changed.candidates, []);
