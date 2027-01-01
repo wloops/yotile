@@ -111,7 +111,11 @@ export async function deviceProof(
 ) {
   if (readDeviceRevocation() && !(method === "DELETE" && path === "/bots/device/session"))
     throw new Error(pickLocale("The local device identity was revoked", "本机设备身份已撤销"));
-  const response = await fetch(daemonOrigin() + "/bots/device/challenge", {
+  const localTurn = /\/turn$/.test(path) && !/\"remote\"\s*:\s*true/.test(raw);
+  const localAck = /\/context\/ack$/.test(path) && !/\"remote\"\s*:\s*true/.test(raw);
+  const localRead = method === "GET" && !/(?:thread-focus|rooms|revisions|delivery-runs|kernel\/freezes|bots\/search)/.test(path);
+  const challenge = localRead ? "?local=1" : localTurn || localAck ? "?preferLocal=1" : "";
+  const response = await fetch(daemonOrigin() + "/bots/device/challenge" + challenge, {
     redirect: "error",
     credentials: "omit",
     cache: "no-store",

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { t3DatabasePath } from "../kernel/t3-receipt-observer.mjs";
 import { isInside } from "./disk-check.mjs";
@@ -144,8 +145,8 @@ async function scanContext(options, request, readProcesses) {
   for (const bucket of readDirs(quarantine)) for (const child of readDirs(bucket)) addInventory(child);
   if (request?.phase === "quarantined" && request.kind !== "artifact") addInventory(request.path);
   const separate = new Set([...trees, ...backupPaths.keys(), root, quarantine]);
-  for (const base of bases) addInventory(base, separate, false);
-  for (const file of [...trees, ...backupPaths.keys()]) addInventory(file, undefined, false);
+  for (const base of bases) { addInventory(base, separate, false); await yieldToEventLoop(); }
+  for (const file of [...trees, ...backupPaths.keys()]) { addInventory(file, undefined, false); await yieldToEventLoop(); }
   // Registered worktrees may live outside the T3 managed root. They still contribute reverse references.
   for (const [repo] of repositories) {
     try {
@@ -480,14 +481,19 @@ export async function collectCleanupEvidence(options = {}, { readProcesses = pro
   const context = await scanContext(options, null, readProcesses);
   const assets = protectedAssets(context);
   for (const tree of [...context.trees].sort()) {
+    await yieldToEventLoop();
     assets.push(summarizeCleanupAsset(await inspectWorktree(context, tree, tree)));
     const artifacts = context.contents.get(tree)?.artifacts ?? [];
     for (const file of artifacts) {
       if (components(file, tree).slice(0, -1).some((part) => ephemeral.has(part))) continue;
       assets.push(summarizeCleanupAsset(await inspectWorktree(context, tree, file, file)));
+      await yieldToEventLoop();
     }
   }
-  for (const [file, type] of context.backupPaths) assets.push(summarizeCleanupAsset(await inspectBackup(context, file, file, type)));
+  for (const [file, type] of context.backupPaths) {
+    assets.push(summarizeCleanupAsset(await inspectBackup(context, file, file, type)));
+    await yieldToEventLoop();
+  }
   if (context.validProjection && !projectionStillValid(context)) {
     context.issues.push("local T3 projection changed during cleanup scan");
     for (const asset of assets) { reason(asset, "local_projection_unavailable"); asset.approvable = false; }

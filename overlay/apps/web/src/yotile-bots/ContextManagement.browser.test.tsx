@@ -163,7 +163,7 @@ it("keeps the device private key non-exportable across IndexedDB reads", async (
   const nonce = crypto.randomUUID();
   let publicKey: CryptoKey | undefined;
   using _fetch = stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (String(input).endsWith("/device/challenge")) return Response.json({ nonce });
+    if (new URL(String(input)).pathname.endsWith("/device/challenge")) return Response.json({ nonce });
     const { key } = JSON.parse(String(init?.body));
     publicKey = await crypto.subtle.importKey(
       "spki",

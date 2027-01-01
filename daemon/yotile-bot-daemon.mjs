@@ -2682,9 +2682,6 @@ async function handleRequest(req, res) {
       const data = await payload(req);
       if (req[cachedLocalTurn] && !authenticated) fail(401, "离线私聊需要已配对的本机客户端或 Bot 凭据");
       if (req[cachedLocalTurn] && data.contextVersion !== 1) fail(403, "离线私聊需要已授权的 V1 上下文");
-      if (req[cachedLocalTurn] && (currentLocal().hubContextReady !== true || !currentLocal().hubContextConfigId ||
-          currentLocal().hubContextConfigId !== storage.status().hostConfigId))
-        throw storageError(503, "本机尚未取得当前 Hub 的完整会话边界镜像，请先连接一次 Hub", "HUB_CONTEXT_UNAVAILABLE");
       const channel = data.channel ?? "private";
       if (channel === "schedule") fail(403, scheduleDeferred);
       if (channel !== "private") fail(400, "无效会话类型");
@@ -2869,7 +2866,7 @@ async function sqliteHttp(req, res) {
       if (!storage.client) throw runtimeModule.replicaOffline();
       // A paired local private turn and its cached ACK can stay host-local while the Hub is unavailable.
       // Remote turns, rooms and controlled writes keep the existing fail-closed path.
-      if (localContext) await storage.client.refresh().catch(() => {});
+      if (localContext) void storage.client.refresh().catch(() => {});
       else {
         await storage.client.refresh();
         const { readOnly, degraded } = storage.status();
@@ -2881,14 +2878,18 @@ async function sqliteHttp(req, res) {
       }
     }
     if (storage.client && effect === "read" && !url.pathname.startsWith("/bots/device/")) {
-      await storage.client.refresh().catch(() => {});
+      void storage.client.refresh().catch(() => {});
     }
     if (storage.client && req.method === "GET" && url.pathname === "/bots/device/challenge") {
       let nonce;
-      try {
-        const result = await storage.client.mutate({ method: "GET", url: req.url, authorization: "", contentType: "", body: "" });
-        nonce = JSON.parse(Buffer.from(result.body, "base64")).nonce;
-      } catch { /* Cached reads use a local challenge while disconnected. */ }
+      const preferLocal = url.searchParams.has("preferLocal") && storage.status().degraded;
+      if (!url.searchParams.has("local") && !preferLocal) {
+        try {
+          const result = await storage.client.mutate({ method: "GET", url: "/bots/device/challenge", authorization: "", contentType: "", body: "" },
+            url.searchParams.has("preferLocal") ? { signal: AbortSignal.timeout(250) } : undefined);
+          nonce = JSON.parse(Buffer.from(result.body, "base64")).nonce;
+        } catch { /* Local conversations do not wait for a slow Hub challenge. */ }
+      }
       replay(res, challengeResponse(probe, deviceIdentity.nonce(nonce)));
       return;
     }
@@ -2900,7 +2901,7 @@ async function sqliteHttp(req, res) {
     const shouldRelay = storage.client && !localAck && (!localTurn || (!storage.status().degraded && !storage.status().readOnly)) &&
       (effect === "data" || relayedControl || (effect === "context" && !url.pathname.endsWith("/memory/sleep/preview")) ||
       (effect === "read" && cachedRoute && !storage.status().degraded && Boolean(req.headers.authorization)));
-    if (localTurn && !shouldRelay) copy[cachedLocalTurn] = true;
+    if (localTurn) copy[cachedLocalTurn] = true;
     if (shouldRelay) {
       const authorization = req.headers.authorization ?? "";
       let registration, pairedId;

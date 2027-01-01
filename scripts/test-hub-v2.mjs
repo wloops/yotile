@@ -251,7 +251,7 @@ test("local turn fallback reuses a verified proof on relay loss and Hub read-onl
   mode = null;
 });
 
-test("offline mirror survives an Agent restart only for the same Hub configuration", async (t) => {
+test("local private turns survive an Agent restart without waiting for Hub configuration", async (t) => {
   const fixture = directory(t);
   const binding = { environmentId: "agent", projectId: "native-agent", threadId: "private-agent" };
   const hub = await start(fixture, "hub", "hub");
@@ -275,7 +275,7 @@ test("offline mirror survives an Agent restart only for the same Hub configurati
   const other = issue(hub.filename, "Different configuration");
   const switched = await start(fixture, "agent", "agent", { ...agentEnv, YOTILE_BOTS_HUB_TOKEN: other.token });
   const signSwitched = await pair(switched.url);
-  assert.equal((await signSwitched("POST", bot + "/turn", { ...binding, contextVersion: 1 }, 503)).code, "HUB_CONTEXT_UNAVAILABLE");
+  assert.ok((await signSwitched("POST", bot + "/turn", { ...binding, contextVersion: 1 })).context.deliveryId);
 });
 
 test("thread focus follows the authenticated host across Hub and Agent, even with identical T3 IDs", async (t) => {
