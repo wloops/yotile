@@ -1591,6 +1591,10 @@ test("PM-078: paired desktops can create and use Bots across Hub and Agent", asy
   await scoped("PATCH", agentRoute, { ...agentThread, revision: (await scoped("GET", agentRoute)).revision });
   const crossHostTurn = await signHub("POST", agentRoute + "/turn", { ...agentThread, remote: true, contextVersion: 1 });
   assert.ok(crossHostTurn.context.deliveryId);
+  assert.equal(Boolean(crossHostTurn.context.daemonReceipt), false);
+  assert.equal((await signHub("POST", "/bots/context/ack", {
+    botId: agentBot, deliveryId: crossHostTurn.context.deliveryId, ...agentThread, remote: true,
+  })).acknowledged, true);
   const token = randomUUID(), peerToken = randomUUID();
   await fs.writeFile(path.join(hub.home, "local.json.identities"), JSON.stringify({ [owner]: sha256(token), [peer]: sha256(peerToken) }), { mode: 0o600 });
   const bot = "/bots/" + owner;
@@ -1627,7 +1631,9 @@ test("PM-078: paired desktops can create and use Bots across Hub and Agent", asy
   assert.equal((await hubHost())?.bots?.[owner], undefined);
   assert.match((await authorized("POST", "/bots/" + peer + "/turn", input(), 409)).error, /家目录不一致/);
   assert.equal((await hubHost())?.bots?.[peer], undefined);
-  assert.ok((await scoped("POST", route, { threadId: target.threadId, contextVersion: 1 }, 200, agent.url)).context.deliveryId);
+  const turn = await scoped("POST", route, { threadId: target.threadId, contextVersion: 1 }, 200, agent.url);
+  assert.ok(turn.context.deliveryId);
+  assert.equal((await scoped("POST", "/bots/context/ack", { botId: owner, deliveryId: turn.context.deliveryId }, 200, agent.url)).acknowledged, true);
   assert.deepEqual((await hubHost()).bots[owner], { ...target, projectId: null });
   assert.ok((await authorized("POST", route, input())).context.deliveryId);
   await scoped("DELETE", "/bots/device/session", undefined, 200, agent.url);

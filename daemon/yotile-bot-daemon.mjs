@@ -2168,7 +2168,8 @@ async function handleRequest(req, res) {
     if (url.pathname === "/bots/context/ack") {
       if (req.method !== "POST") fail(405, "不支持该操作");
       const { deliveryId, botId: requestedBot, environmentId, threadId, remote } = await payload(req);
-      const botId = actorFor(req, req[deviceRequest] ? required(requestedBot, 128, "botId") : undefined);
+      const botId = actorFor(req, req[deviceRequest] ? required(requestedBot, 128, "botId") : undefined,
+        undefined, { interactive: true });
       const target = environmentId !== undefined || threadId !== undefined || remote === true ? {
         environmentId: focusReceiverId(environmentId, "environmentId"), threadId: focusReceiverId(threadId, "threadId"),
       } : undefined;
