@@ -543,7 +543,7 @@ async function startDaemon(t, root, { env = {}, captureStderr = false } = {}) {
       if (body !== undefined) req.write(body);
       req.end();
     });
-  return { call, rawCall, child, exit, readStderr: () => stderr };
+  return { url, call, rawCall, child, exit, readStderr: () => stderr };
 }
 const git = (cwd, ...args) =>
   execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -3732,11 +3732,11 @@ test("maintenance status and trigger require a live local device signature", asy
   const cleanupPath = "/maintenance/cleanup";
   assert.equal((await daemon.call("GET", cleanupPath)).status, 401);
   const cleanupStatus = await signed("GET", cleanupPath);
-  assert.equal(cleanupStatus.canManageHost, false);
+  assert.equal(cleanupStatus.canManageHost, true);
   assert.equal(cleanupStatus.available, false);
   assert.equal(cleanupStatus.settings.enabled, false);
   assert.deepEqual(cleanupStatus.candidates, []);
-  await signed("POST", cleanupPath + "/settings", { enabled: true, projects: [], batchLimit: 1, confirmed: true }, 403);
+  await signed("POST", cleanupPath + "/settings", { enabled: true, projects: [], batchLimit: 1, confirmed: true }, 503);
   assert.deepEqual(await signed("GET", statusPath), { enabled: false, running: false, nextRunAt: null, lastRun: null,
     canCleanLogs: true, activeRunId: null, reportVersion: null, reportScan: null, stateError: null });
   await signed("POST", runPath, undefined, 409);
@@ -3974,7 +3974,7 @@ test("PM-071: loopback and Bot Bearer see only schedule counts while management 
   assert.equal((await call(hub.url, "GET", healthPath, undefined, device.header)).status, 401);
 });
 
-test("the signed Owner can quarantine, undo and remove a clean worktree with ignored outputs", async (t) => {
+test("a local host manager can quarantine, undo and remove a clean worktree with cleanup enabled by default", async (t) => {
   const { generateKeyPairSync, sign } = await import("node:crypto");
   const { home, database, repo, tree } = cleanupEvidenceFixture(t);
   const source = tree("with-build-outputs");
@@ -3988,23 +3988,26 @@ test("the signed Owner can quarantine, undo and remove a clean worktree with ign
   const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const key = keys.publicKey.export({ type: "spki", format: "der" }).toString("base64");
   await fs.writeFile(path.join(home, "local.json"), JSON.stringify({ version: 1, sync: {}, bots: {}, devices: { [owner]: { key, allBots: true } } }));
-  const daemon = await startDaemon(t, path.join(home, "bots"), { env: { HOME: home, YOTILE_BOTS_T3_DB_PATH: database,
-    YOTILE_BOTS_CLEANUP_OWNER_DEVICE_ID: owner } });
+  const daemon = await startDaemon(t, path.join(home, "bots"), { env: { HOME: home, YOTILE_BOTS_T3_DB_PATH: database } });
   const storageStatus = await (await daemon.call("GET", "/storage/status")).json();
   assert.equal(storageStatus.storage, "sqlite");
   assert.equal(storageStatus.mode, "standalone");
-  async function signed(method, operation = "", body, expected = 200) {
+  async function signed(method, operation = "", body, expected = 200, headers = {}) {
     const suffix = "/maintenance/cleanup" + operation;
     const { nonce } = await (await daemon.call("GET", "/device/challenge")).json();
     const input = Buffer.from(JSON.stringify(["yotile-device-v1", owner, nonce, method, "/bots" + suffix,
       sha256(body === undefined ? "" : JSON.stringify(body))]));
     const signature = sign("sha256", input, { key: keys.privateKey, dsaEncoding: "ieee-p1363" }).toString("base64");
-    const response = await daemon.call(method, suffix, body, { Authorization: "YotileDevice " + owner + " " + nonce + " " + signature });
+    const response = await daemon.call(method, suffix, body, { ...headers, Authorization: "YotileDevice " + owner + " " + nonce + " " + signature });
     const data = await response.json();
     assert.equal(response.status, expected, data.error);
     return data;
   }
-  let status;
+  const browser = { Origin: "http://localhost:5173" };
+  assert.equal((await signed("GET", "", undefined, 200, browser)).canManageHost, false);
+  await signed("POST", "/approve", {}, 403, browser);
+  let status = await signed("GET");
+  assert.equal(status.canManageHost, true);
   const deadline = performance.now() + 10_000;
   do {
     status = await signed("GET");
@@ -4040,6 +4043,69 @@ test("the signed Owner can quarantine, undo and remove a clean worktree with ign
   await assert.rejects(fs.stat(second.moved), { code: "ENOENT" });
   assert.ok(!git(repo, "worktree", "list", "--porcelain").includes(second.moved));
   assert.equal((await signed("GET")).items[0].state, "purged");
+});
+
+test("cleanup rejects Hub relay, honors an explicit local Owner, and disables itself for a malformed override", async (t) => {
+  const { generateKeyPairSync, sign } = await import("node:crypto");
+  const { home, database, tree } = cleanupEvidenceFixture(t);
+  const source = tree("pinned-owner-fixture");
+  const root = path.join(home, "bots");
+  const connection = issue(path.join(home, "yotile.db"), "Cleanup relay fixture");
+  const start = (owner) => startDaemon(t, root, { env: { YOTILE_BOTS_MODE: "hub", YOTILE_BOTS_T3_DB_PATH: database,
+    YOTILE_BOTS_CLEANUP_OWNER_DEVICE_ID: owner } });
+  const identities = Array.from({ length: 3 }, () => {
+    const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    return { id: randomUUID(), key: keys.publicKey.export({ type: "spki", format: "der" }).toString("base64"), privateKey: keys.privateKey };
+  });
+  const [owner, other, remote] = identities;
+  const devices = Object.fromEntries(identities.map(({ id, key }) => [id, { key, allBots: true,
+    ...(id === remote.id && { hubDeviceId: connection.id }) }]));
+  await fs.writeFile(path.join(home, "local.json"), JSON.stringify({ version: 1, bots: {}, devices }));
+  const endpoint = "/maintenance/cleanup";
+  async function signed(daemon, identity, method, suffix = "", body, expected = 200) {
+    const { nonce } = await (await daemon.call("GET", "/device/challenge")).json();
+    const input = Buffer.from(JSON.stringify(["yotile-device-v1", identity.id, nonce, method, "/bots" + endpoint + suffix,
+      sha256(body === undefined ? "" : JSON.stringify(body))]));
+    const signature = sign("sha256", input, { key: identity.privateKey, dsaEncoding: "ieee-p1363" }).toString("base64");
+    const response = await daemon.call(method, endpoint + suffix, body,
+      { Authorization: "YotileDevice " + identity.id + " " + nonce + " " + signature });
+    const data = await response.json();
+    assert.equal(response.status, expected, data.error);
+    return data;
+  }
+  const settings = { enabled: false, projects: [], batchLimit: 5, confirmed: true };
+  let daemon = await start("");
+  for (const identity of [owner, other]) assert.equal((await signed(daemon, identity, "GET")).canManageHost, true);
+  await signed(daemon, remote, "POST", "/settings", settings, 403);
+  for (const [method, suffix, body] of [["GET", "", ""], ["POST", "/settings", Buffer.from(JSON.stringify(settings)).toString("base64")]]) {
+    const relay = await callSQLite(new URL(daemon.url).origin, "POST", "/hub/v1/mutate", {
+      request: { method, url: "/bots" + endpoint + suffix, authorization: "", contentType: body ? "application/json" : "", body },
+      expectedRevision: 0,
+    }, connection.header);
+    assert.equal(relay.status, 403, JSON.stringify(relay.body));
+    assert.equal(relay.body.error, "This route is local to the host");
+  }
+  daemon.child.kill("SIGTERM");
+  await daemon.exit;
+  daemon = await start(owner.id);
+  const deadline = performance.now() + 10_000;
+  let status;
+  do {
+    status = await signed(daemon, owner, "GET");
+    if (status.available) break;
+    await delay(25);
+  } while (performance.now() < deadline);
+  assert.ok(status.candidates.some(({ path: file }) => file === source), JSON.stringify(status));
+  const denied = await signed(daemon, other, "GET");
+  assert.equal(denied.canManageHost, false);
+  assert.deepEqual(denied.candidates, []);
+  await signed(daemon, other, "POST", "/settings", settings, 403);
+  await signed(daemon, owner, "POST", "/settings", settings);
+  daemon.child.kill("SIGTERM");
+  await daemon.exit;
+  daemon = await start("malformed-owner");
+  assert.equal((await signed(daemon, owner, "GET")).available, false);
+  await signed(daemon, owner, "POST", "/settings", settings, 403);
 });
 
 async function cleanupFixture(t) {

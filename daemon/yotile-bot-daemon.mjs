@@ -1784,7 +1784,7 @@ const diskCheck = startDiskCheckScheduler(maintenanceConfigPath(), { protectedRo
     { kind: "disk", ownerId: localBindingKey, id: "disk-check" }, { slot: trigger === "scheduled" ? start.getTime() : null, authorize, work })),
 });
 const cleanupOwner = process.env.YOTILE_BOTS_CLEANUP_OWNER_DEVICE_ID;
-const isCleanupOwner = (id) => Boolean(id && id === cleanupOwner && deviceIdentity.canManageHost(id) &&
+const isCleanupOwner = (id) => Boolean(id && (!cleanupOwner || id === cleanupOwner) && deviceIdentity.canManageHost(id) &&
   !currentLocal().devices?.[id]?.hubDeviceId);
 function cleanupActor(req) {
   const origin = req.headers.origin;
@@ -1793,7 +1793,7 @@ function cleanupActor(req) {
   return null;
 }
 async function initializeCleanup() {
-  if (storage.mode === "snapshot-follower" || !/^[a-f0-9-]{36}$/.test(cleanupOwner ?? "")) return null;
+  if (storage.mode === "snapshot-follower" || (cleanupOwner && !/^[a-f0-9-]{36}$/.test(cleanupOwner))) return null;
   const home = fs.realpathSync(os.homedir());
   const host = localCleanupHost(home);
   if (!host) return null;
@@ -1804,7 +1804,7 @@ async function initializeCleanup() {
     worktreesRoot: path.join(path.dirname(path.dirname(t3DatabasePath(home))), "worktrees"),
     inspect: evidence.createCleanupInspector?.(options),
     collect: evidence.collectCleanupEvidence && (() => evidence.collectCleanupEvidence(options)),
-    authorizeOwner: isCleanupOwner, authorizeAutomation: () => isCleanupOwner(cleanupOwner),
+    authorizeOwner: isCleanupOwner, authorizeAutomation: () => !cleanupOwner || isCleanupOwner(cleanupOwner),
     protectedRoots: [publicRoot, root, storage.filename],
   });
 }

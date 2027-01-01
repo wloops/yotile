@@ -291,7 +291,7 @@ export async function createPipelineService({ path, home, getDeviceId, log = con
           optionSchema, optionValues, revision: viewRevision, t3: { model: redact(t3.model), baseRef: redact(t3.baseRef) },
           enabled: enabled(pipeline), schedulerDeviceId: redact(schedulerDeviceId ?? null), isSchedulerHost,
           intervalSeconds, running: activePipelineId === id, stateOwnerMismatch,
-          ...stateStats(currentState),
+          ...stateStats(currentState, redact),
           lastRunAt: lastRun?.startedAt ?? null, lastRunOk: lastRun?.ok ?? null,
           lastDryRunAt: currentState ? dryRuns.get(id) ?? null : null, lastError: lastError ?? redact(lastRun?.error ?? null) };
       }));

@@ -1115,6 +1115,34 @@ async function multiSourceFixture(t, discover = false) {
     attachment: (id) => join(f.stateDir, 'attachments', f.pipeline.id, id, 'shared-message', 'image-1.png') };
 }
 
+test('pipeline overview aggregates saved channel and direct cursors with redacted channel names', async (t) => {
+  const f = await multiSourceFixture(t);
+  const binding = await fixtureBinding(f);
+  const channel = { ...emptyState(), name: 'Channel ' + apiKey, lastSeenAt: reportAt(30), initialFrom: reportAt(60),
+    seenIds: { shared: reportAt(30) }, issues: { channel: { id: 'channel-issue' } } };
+  await f.seed({ ...emptyState(), binding, lastSeenAt: reportAt(50), seenIds: { legacy: reportAt(50) },
+    sources: { 'channel-a': channel }, directSources: {
+      [directSourceKey('direct-a')]: { connectedAt: f.connectedAt, lastSeenAt: reportAt(10), seenCount: 3,
+        boundaryIds: [fingerprint('direct-boundary')] },
+      [directSourceKey('direct-b')]: { connectedAt: f.connectedAt, lastSeenAt: reportAt(20), seenCount: 2,
+        boundaryIds: [], business: { ...emptyState(), seenIds: { shared: reportAt(20) },
+          issues: { direct: { id: 'direct-issue' } }, threads: { direct: { id: 'direct-thread' } }, pending: {} } },
+    } });
+  const service = await createPipelineService({ ...f.dependencies, path: f.file, getDeviceId: () => 'manual' });
+  t.after(() => service.close());
+  const [overview] = await service.overview(new Set([botId]));
+  const status = await service.status(botId, f.pipeline.id);
+  const { seenCount, issueCount, threadCount, pendingCount, lastSeenAt, sourceStatuses } = overview;
+  assert.deepEqual({ seenCount, issueCount, threadCount, pendingCount, lastSeenAt },
+    { seenCount: 7, issueCount: 2, threadCount: 1, pendingCount: 1, lastSeenAt: reportAt(10) });
+  assert.deepEqual(sourceStatuses, [{ sourceId: 'channel-a', name: configRedactor(f.pipeline, f.config.gateway, f.dependencies.env)(channel.name),
+    lastSeenAt: channel.lastSeenAt, initialFrom: channel.initialFrom, seenCount: 1, issueCount: 1, threadCount: 0, pendingCount: 0 }]);
+  assert.equal(JSON.stringify(overview).includes(apiKey), false);
+  assert.deepEqual({ seen: status.seen, issues: status.issues, threads: status.threads, pending: status.pending,
+    lastSeenAt: status.lastSeenAt, sourceStatuses: status.sourceStatuses },
+  { seen: 7, issues: 2, threads: 1, pending: true, lastSeenAt, sourceStatuses });
+});
+
 test('version-1 source cursors survive reload and recover attachments and batches by source ID', async (t) => {
   const f = await multiSourceFixture(t);
   const binding = await fixtureBinding(f);
