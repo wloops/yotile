@@ -4060,7 +4060,39 @@ test("a local host manager can quarantine, undo and remove a clean worktree with
   const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const key = keys.publicKey.export({ type: "spki", format: "der" }).toString("base64");
   await fs.writeFile(path.join(home, "local.json"), JSON.stringify({ version: 1, sync: {}, bots: {}, devices: { [owner]: { key, allBots: true } } }));
-  const daemon = await startDaemon(t, path.join(home, "bots"), { env: { HOME: home, YOTILE_BOTS_T3_DB_PATH: database } });
+  const preload = path.join(home, "cleanup-latency-fixture.mjs");
+  await fs.writeFile(preload, [
+    'import fs from "node:fs";',
+    'import { threadId } from "node:worker_threads";',
+    'import childProcesses from "node:child_process";',
+    'import { syncBuiltinESMExports } from "node:module";',
+    'const readdir = fs.readdirSync;',
+    'fs.readdirSync = (folder, ...args) => {',
+    '  if (String(folder).endsWith("/with-build-outputs") && fs.existsSync(new URL("./delay-release", import.meta.url))) {',
+    '    fs.appendFileSync(new URL("./release-observed", import.meta.url), String(threadId) + "\\n");',
+    '    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 350);',
+    '  }',
+    '  return readdir(folder, ...args);',
+    '};',
+    'const execFile = childProcesses.execFile;',
+    'const custom = Symbol.for("nodejs.util.promisify.custom");',
+    'childProcesses.execFile = (...args) => execFile(...args);',
+    'childProcesses.execFile[custom] = (file, args, options) => {',
+    '  if (file !== "git" || !args.includes("worktree") || !args.includes("remove")) return execFile[custom](file, args, options);',
+    '  fs.writeFileSync(new URL("./remove-started", import.meta.url), "");',
+    '  return new Promise((resolve, reject) => {',
+    '    const gate = new URL("./remove-continue", import.meta.url);',
+    '    const timer = setInterval(() => {',
+    '      if (!fs.existsSync(gate)) return;',
+    '      clearInterval(timer);',
+    '      execFile[custom](file, args, options).then(resolve, reject);',
+    '    }, 10);',
+    '  });',
+    '};',
+    'syncBuiltinESMExports();',
+  ].join("\n"));
+  const daemon = await startDaemon(t, path.join(home, "bots"), { env: { HOME: home, YOTILE_BOTS_T3_DB_PATH: database,
+    NODE_OPTIONS: "--import=" + pathToFileURL(preload).href } });
   const storageStatus = await (await daemon.call("GET", "/storage/status")).json();
   assert.equal(storageStatus.storage, "sqlite");
   assert.equal(storageStatus.mode, "standalone");
@@ -4111,7 +4143,34 @@ test("a local host manager can quarantine, undo and remove a clean worktree with
   assert.equal(git(source, "rev-parse", "HEAD"), merged);
   const second = await quarantine(await signed("GET"));
   await signed("POST", "/release", { id: second.id, confirmed: false }, 400);
-  await signed("POST", "/release", { id: second.id, confirmed: true });
+  await fs.writeFile(path.join(home, "delay-release"), "");
+  let released = false;
+  const release = signed("POST", "/release", { id: second.id, confirmed: true }).finally(() => { released = true; });
+  async function probeDuringRelease(marker) {
+    const deadline = performance.now() + 5000;
+    const file = path.join(home, marker);
+    while (performance.now() < deadline && !await fs.stat(file).catch(() => null)) await delay(10);
+    await fs.stat(file);
+    assert.equal(released, false);
+    for (const route of ["", "/storage/status"]) {
+      const response = await fetch(daemon.url + route, { signal: AbortSignal.timeout(1000) });
+      assert.equal(response.status, 200);
+      await response.json();
+    }
+  }
+  try {
+    await probeDuringRelease("release-observed");
+    await probeDuringRelease("remove-started");
+    assert.equal((await signed("GET")).items[0].pending, "release");
+    const currentSettings = (await signed("GET")).settings;
+    await signed("POST", "/settings", { ...currentSettings, enabled: false, confirmed: true }, 409);
+  } finally {
+    await fs.writeFile(path.join(home, "remove-continue"), "");
+    await release;
+  }
+  const threads = (await fs.readFile(path.join(home, "release-observed"), "utf8")).trim().split("\n");
+  assert.ok(threads.length >= 2, "release ran evidence inventory and final mount checks");
+  assert.ok(threads.every((thread) => Number(thread) > 0), "both directory checks ran outside the request thread");
   await assert.rejects(fs.stat(second.moved), { code: "ENOENT" });
   assert.ok(!git(repo, "worktree", "list", "--porcelain").includes(second.moved));
   assert.equal((await signed("GET")).items[0].state, "purged");

@@ -8,6 +8,7 @@ import { isInside } from "./disk-check.mjs";
 import { canonical, entry, operateOnAsset, privateDirectory } from "./cleanup-files.mjs";
 import { artifactNames } from "./cleanup-git.mjs";
 import { sqliteEvidence } from "./cleanup-sqlite.mjs";
+import { runCleanupTask } from "./cleanup-worker.mjs";
 
 const HOUR = 3_600_000;
 const APPROVAL_TTL = 10 * 60_000;
@@ -226,22 +227,29 @@ export function createAssetLifecycle({ home, host, inspect, authorizeOwner, auth
         if (moving && actor && (item.approval?.actor !== actor || item.approval.expires <= now() ||
             !isDeepStrictEqual(item.approval.identity, asset.identity))) fail(409, "Owner 批复已过期或证据不匹配");
       };
+      await evidence.refreshProjection?.();
       checkPermission();
       privateDirectory(quarantine);
       privateDirectory(path.dirname(moving ? destination : location));
       if (destination && entry(destination)) fail(409, "目的路径已占用");
-      item = { ...item, repository, pending: { operation, at: now() } };
-      transaction(() => save(item, operation + "_started", actor ?? "automatic"));
-      started = true;
-      // The intent survives a crash. The following transaction serializes the mutation with settings writes.
-      transaction(() => {
-        operateOnAsset(operation, asset, location, destination, repository, checkPermission);
-        save({ ...item, pending: null, reason: null,
-          state: moving ? "quarantined" : restoring ? "restored" : "purged",
-          expiresAt: moving ? new Date(now() + 48 * HOUR).toISOString() : item.expiresAt,
-          noticePending: moving,
-        }, operation + "_completed", actor ?? "automatic");
+      // Hold the host lease across asynchronous checks. Settings can change until the final guard.
+      const checkMounts = (file, device) => runCleanupTask("mounts", { file, device }, { timeoutMs: 15_000 });
+      await operateOnAsset(operation, asset, location, destination, repository, checkMounts, async (change) => {
+        await evidence.refreshProjection?.();
+        transaction(() => {
+          checkPermission();
+          item = { ...item, repository, pending: { operation, at: now() } };
+          save(item, operation + "_started", actor ?? "automatic");
+        });
+        started = true;
+        // The persisted intent fences settings changes until the child result is recorded.
+        await change();
       });
+      transaction(() => save({ ...item, pending: null, reason: null,
+        state: moving ? "quarantined" : restoring ? "restored" : "purged",
+        expiresAt: moving ? new Date(now() + 48 * HOUR).toISOString() : item.expiresAt,
+        noticePending: moving,
+      }, operation + "_completed", actor ?? "automatic"));
     } catch (error) {
       const reason = error.status ? error.message : "无法核验资产或完成操作";
       const state = !started && restoring ? item.state : "needs-review";
@@ -257,6 +265,24 @@ export function createAssetLifecycle({ home, host, inspect, authorizeOwner, auth
       reason: null, noticePending: false, approval: actor ? { actor, identity: asset.identity, expires: now() + APPROVAL_TTL } : null };
     transaction(() => save(item, item.state, actor ?? "automatic"));
     return item;
+  }
+
+  function updateSettings(patch, actor) {
+    owner(actor);
+    const { enabled, projects, batchLimit } = patch ?? {};
+    if (typeof enabled !== "boolean" || !Array.isArray(projects) || new Set(projects).size !== projects.length ||
+        projects.some((id) => eligibleProject?.(id) !== true && (enabled || !settings().projects.includes(id))) ||
+        !Number.isInteger(batchLimit) || batchLimit < 1 || batchLimit > 50)
+      fail(400, "清理开关、项目或批次上限无效");
+    if (enabled) assertAvailable();
+    database(true);
+    transaction(() => {
+      const lease = db.prepare("SELECT pid FROM lease WHERE singleton=1").get();
+      if (lease && liveProcess(lease.pid) && items().some((item) => item.pending)) fail(409, "本机回收操作正在运行");
+      const next = { enabled, projects, batchLimit };
+      db.prepare("INSERT OR REPLACE INTO metadata VALUES ('settings',?)").run(JSON.stringify({ actor, ...next }));
+      audit(null, "settings", JSON.stringify({ actor, ...next }));
+    });
   }
 
   return {
@@ -276,22 +302,7 @@ export function createAssetLifecycle({ home, host, inspect, authorizeOwner, auth
         return statusFrom(snapshot, Boolean(owner));
       });
     },
-    updateSettings(patch, actor) {
-      owner(actor);
-      database(false);
-      const { enabled, projects, batchLimit } = patch ?? {};
-      if (typeof enabled !== "boolean" || !Array.isArray(projects) || new Set(projects).size !== projects.length ||
-          projects.some((id) => eligibleProject?.(id) !== true && (enabled || !settings().projects.includes(id))) ||
-          !Number.isInteger(batchLimit) || batchLimit < 1 || batchLimit > 50)
-        fail(400, "清理开关、项目或批次上限无效");
-      if (enabled) assertAvailable();
-      database(true);
-      transaction(() => {
-        const next = { enabled, projects, batchLimit };
-        db.prepare("INSERT OR REPLACE INTO metadata VALUES ('settings',?)").run(JSON.stringify({ actor, ...next }));
-        audit(null, "settings", JSON.stringify({ actor, ...next }));
-      });
-    },
+    updateSettings,
     async approve(input, actor) {
       owner(actor);
       assertAvailable();

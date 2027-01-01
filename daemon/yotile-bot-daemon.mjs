@@ -1831,11 +1831,10 @@ async function initializeCleanup() {
   if (!host) return null;
   const evidenceUrl = new URL("./maintenance/cleanup-evidence.mjs", import.meta.url);
   const evidence = fs.existsSync(evidenceUrl) ? await import(evidenceUrl.href) : {};
-  const options = { home, host };
+  const worker = evidence.collectCleanupEvidence && (await import("./maintenance/cleanup-worker.mjs")).cleanupWorker({ home, host });
   return startCleanupService({ home, host,
     worktreesRoot: path.join(path.dirname(path.dirname(t3DatabasePath(home))), "worktrees"),
-    inspect: evidence.createCleanupInspector?.(options),
-    collect: evidence.collectCleanupEvidence && (() => evidence.collectCleanupEvidence(options)),
+    inspect: worker?.inspect, collect: worker?.collect, closeEvidence: worker?.close,
     authorizeOwner: isCleanupOwner, authorizeAutomation: () => !cleanupOwner || isCleanupOwner(cleanupOwner),
     protectedRoots: [publicRoot, root, storage.filename],
   });

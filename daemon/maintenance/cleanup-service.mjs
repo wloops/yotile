@@ -19,7 +19,7 @@ export function localCleanupHost(home, env = process.env) {
   return id.length > 0 && id.length <= 256 ? id : null;
 }
 
-export function startCleanupService({ home, host, inspect, collect, authorizeOwner, authorizeAutomation, worktreesRoot, protectedRoots, log = console.warn }) {
+export function startCleanupService({ home, host, inspect, collect, closeEvidence, authorizeOwner, authorizeAutomation, worktreesRoot, protectedRoots, log = console.warn }) {
   let report;
   let issue;
   let active;
@@ -115,6 +115,6 @@ export function startCleanupService({ home, host, inspect, collect, authorizeOwn
       try { return await action(operation, body, actor); }
       finally { actions--; closeLedger(); }
     },
-    close() { closed = true; clearInterval(timer); closeLedger(); },
+    close() { closed = true; clearInterval(timer); closeEvidence?.(); closeLedger(); },
   };
 }
