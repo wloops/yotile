@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { t3DatabasePath } from "../kernel/t3-receipt-observer.mjs";
 import { isInside } from "./disk-check.mjs";
@@ -144,8 +145,8 @@ async function scanContext(options, request, readProcesses) {
   for (const bucket of readDirs(quarantine)) for (const child of readDirs(bucket)) addInventory(child);
   if (request?.phase === "quarantined" && request.kind !== "artifact") addInventory(request.path);
   const separate = new Set([...trees, ...backupPaths.keys(), root, quarantine]);
-  for (const base of bases) addInventory(base, separate, false);
-  for (const file of [...trees, ...backupPaths.keys()]) addInventory(file, undefined, false);
+  for (const base of bases) { addInventory(base, separate, false); await yieldToEventLoop(); }
+  for (const file of [...trees, ...backupPaths.keys()]) { addInventory(file, undefined, false); await yieldToEventLoop(); }
   // Registered worktrees may live outside the T3 managed root. They still contribute reverse references.
   for (const [repo] of repositories) {
     try {
@@ -183,12 +184,14 @@ async function scanContext(options, request, readProcesses) {
     graphComplete, validProjection, processes: await readProcesses() };
 }
 
-function projectionStillValid({ t3File, projection }) {
+export function matchingProjectionRevision({ t3File, projection }) {
   try {
-    if (sqliteRevision(t3File) === projection.revision) return true;
+    if (sqliteRevision(t3File) === projection.revision) return projection.revision;
     const current = localProjection(t3File);
-    return isDeepStrictEqual(current.projects, projection.projects) && isDeepStrictEqual(current.threads, projection.threads);
-  } catch { return false; }
+    if (isDeepStrictEqual(current.projects, projection.projects) && isDeepStrictEqual(current.threads, projection.threads))
+      return current.revision;
+  } catch { /* Unverifiable evidence remains blocked. */ }
+  return null;
 }
 
 function makeAsset(kind, file, project) {
@@ -490,15 +493,20 @@ export async function collectCleanupEvidence(options = {}, { readProcesses = pro
   const context = await scanContext(options, null, readProcesses);
   const assets = protectedAssets(context);
   for (const tree of [...context.trees].sort()) {
+    await yieldToEventLoop();
     assets.push(summarizeCleanupAsset(await inspectWorktree(context, tree, tree)));
     const artifacts = context.contents.get(tree)?.artifacts ?? [];
     for (const file of artifacts) {
       if (components(file, tree).slice(0, -1).some((part) => ephemeral.has(part))) continue;
       assets.push(summarizeCleanupAsset(await inspectWorktree(context, tree, file, file)));
+      await yieldToEventLoop();
     }
   }
-  for (const [file, type] of context.backupPaths) assets.push(summarizeCleanupAsset(await inspectBackup(context, file, file, type)));
-  if (context.validProjection && !projectionStillValid(context)) {
+  for (const [file, type] of context.backupPaths) {
+    assets.push(summarizeCleanupAsset(await inspectBackup(context, file, file, type)));
+    await yieldToEventLoop();
+  }
+  if (context.validProjection && matchingProjectionRevision(context) === null) {
     context.issues.push("local T3 projection changed during cleanup scan");
     for (const asset of assets) { reason(asset, "local_projection_unavailable"); asset.approvable = false; }
   }
@@ -510,7 +518,7 @@ export async function collectCleanupEvidence(options = {}, { readProcesses = pro
     estimatedBytes, recovery: context.recovery, issues: context.issues };
 }
 
-export function createCleanupInspector(options = {}, { readProcesses = processReferences } = {}) {
+export function createCleanupInspector(options = {}, { readProcesses = processReferences, includeProjection = false } = {}) {
   return async function inspect({ path: file, originalPath = file, kind, projectId, host, phase = "source" }) {
     const blocked = { host, projectId, kind, path: file, level: "red", safe: false, repository: null,
       dev: null, ino: null, head: null, summary: null };
@@ -537,11 +545,16 @@ export function createCleanupInspector(options = {}, { readProcesses = processRe
           (path.dirname(originalPath) === context.backupRoot ? "migration" : "upgrade"));
         if (type) asset = await inspectBackup(context, file, originalPath, type);
       }
-      const isCurrent = () => projectionStillValid(context);
-      if (!asset?.identity || asset.projectId !== projectId || (kind !== "backup" && !context.projects.some((project) => project.projectId === projectId && project.eligible)) || !isCurrent()) return blocked;
+      const { t3File, projection } = context;
+      const projectionCheck = { t3File, projection };
+      const isCurrent = () => matchingProjectionRevision(projectionCheck) !== null;
+      if (!asset?.identity || asset.projectId !== projectId || (kind !== "backup" && !context.projects.some((project) => project.projectId === projectId && project.eligible))) return blocked;
+      const revision = matchingProjectionRevision(projectionCheck);
+      if (revision === null) return blocked;
       const { dev, ino, head, digest: summary } = asset.identity;
       return { ...blocked, dev, ino, head, summary, level: asset.grade, safe: canApproveCleanup(asset),
-        repository: kind === "worktree" ? asset.evidence.repository : null, reasons: asset.reasons, isCurrent };
+        repository: kind === "worktree" ? asset.evidence.repository : null, reasons: asset.reasons,
+        ...(includeProjection ? { projectionCheck: { t3File, projection: { ...projection, revision } } } : { isCurrent }) };
     } catch { return blocked; }
   };
 }

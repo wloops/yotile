@@ -32,7 +32,6 @@ const candidate = Schema.Struct({
     threads: Schema.Unknown,
     reverseDependencies: Schema.Unknown,
     recovery: Schema.Unknown,
-    artifact: Schema.optionalKey(Schema.Unknown),
   }),
 });
 const item = Schema.Struct({
@@ -51,13 +50,24 @@ const item = Schema.Struct({
   pending: Schema.optionalKey(Schema.NullOr(Schema.String)),
   reason: Schema.NullOr(Schema.String),
 });
-const settings = Schema.Struct({ enabled: Schema.Boolean });
+const settings = Schema.Struct({
+  enabled: Schema.Boolean,
+  projects: Schema.Array(Schema.String),
+  batchLimit: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(50)),
+});
 const decodeStatus = Schema.decodeUnknownSync(
   Schema.Struct({
     host: Schema.String,
     available: Schema.Boolean,
     canManageHost: Schema.Boolean,
     settings,
+    projects: Schema.Array(
+      Schema.Struct({
+        projectId: Schema.String,
+        path: Schema.String,
+        eligible: Schema.Boolean,
+      }),
+    ),
     candidates: Schema.Array(candidate),
     items: Schema.Array(item),
     estimatedBytes: Schema.NullOr(count),
@@ -70,8 +80,9 @@ const decodeReceipt = Schema.decodeUnknownSync(Schema.Struct({ ok: Schema.Litera
 export type CleanupStatus = ReturnType<typeof decodeStatus>;
 export type CleanupCandidate = typeof candidate.Type;
 export type CleanupItem = typeof item.Type;
+export type CleanupSettings = typeof settings.Type;
 export type CleanupAction =
-  | { type: "settings"; body: { enabled: boolean; confirmed: true } }
+  | { type: "settings"; body: CleanupSettings & { confirmed: true } }
   | { type: "approve"; body: Pick<CleanupCandidate, "identity" | "kind" | "projectId"> }
   | { type: "restore"; body: { id: string } }
   | { type: "release"; body: { id: string; confirmed: true } };

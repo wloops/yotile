@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { document } from "./storage/repository.mjs";
 import { validateSnapshot } from "./storage/migration.mjs";
 import { storageError } from "./storage/errors.mjs";
@@ -20,6 +21,9 @@ export class HubClient {
   #hubDeviceId = null;
   #deviceId = null;
   #backupStatus = null;
+  #hostContextRevision = null;
+  #configurationId;
+  onHostContext = null;
   constructor({ url, token, onSnapshot, pollMs = 1500, timeoutMs = 2500 }) {
     const parsed = URL.parse(url ?? "");
     if (!parsed || !["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash ||
@@ -27,6 +31,7 @@ export class HubClient {
       throw new TypeError("Hub URL must use HTTPS or loopback HTTP, without credentials");
     if (!/^[A-Za-z0-9_-]{43,128}$/.test(token ?? "")) throw new TypeError("Hub device credential is missing or invalid");
     this.url = parsed.href.replace(/\/+$/, "");
+    this.#configurationId = createHash("sha256").update(JSON.stringify([this.url, token])).digest("hex");
     this.#token = token;
     this.onSnapshot = onSnapshot;
     this.pollMs = pollMs;
@@ -35,6 +40,7 @@ export class HubClient {
 
   status() { return { degraded: !this.#healthy, readOnly: !this.#healthy || this.#readOnly,
     sseOnline: this.#sseOnline && this.#healthy, hubUrl: this.url, hubDeviceId: this.#hubDeviceId, hostId: this.#deviceId,
+    hostConfigId: this.#configurationId,
     upstream: this.#backupStatus }; }
 
   async #request(endpoint, body, signal = AbortSignal.timeout(this.timeoutMs)) {
@@ -45,7 +51,7 @@ export class HubClient {
         headers: { Authorization: "Bearer " + this.#token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     } catch { this.#healthy = false; throw offline(); }
-    if (!response.ok && !["mutate", "ack", "room-events", "thread-focus-proof"].includes(endpoint)) {
+    if (!response.ok && !["mutate", "ack", "room-events", "thread-focus-proof", "host-context"].includes(endpoint)) {
       this.#healthy = false;
       await response.body?.cancel();
       throw offline();
@@ -95,6 +101,14 @@ export class HubClient {
       await this.onSnapshot(files, revision);
       this.#revision = revision;
       this.#snapshotDocumentRevision = health.writeRevision;
+    }
+    if (health.latestRevision !== this.#hostContextRevision) {
+      const context = await this.#json("host-context");
+      if (context.status === 404) {
+        // An older Hub can still relay online turns, but cannot seed the offline boundary mirror.
+      } else if (context.status !== undefined) throw offline();
+      else await this.onHostContext?.(context);
+      this.#hostContextRevision = health.latestRevision;
     }
     if (Number.isSafeInteger(health.latestRevision)) this.#revision = Math.max(this.#revision ?? 0, health.latestRevision);
     this.#healthy = true;

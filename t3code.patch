@@ -79,7 +79,7 @@ index b36873a62dbd028c49979c083f0840acc22cf2cf..945abdffdd7e89521aa89962a9a40aa2
 @@ -4188,6 +4200,15 @@ export default function ChatView(props: ChatViewProps) {
    } = activeThread;
    const detailsTaskList = embedded ? null : findLatestTaskList(serverProjection);
-
+ 
 +  const botActionsReady = privateBotChat && activeMessageCount > 0 && canOperateThread &&
 +    canRunThreadCommand && !activeThreadShell?.archivedAt && !isProviderSubagent &&
 +    selectedProviderEntry?.isAvailable && selectedProviderEntry.enabled && clientSettingsHydrated &&
@@ -134,7 +134,7 @@ index 32047c8803a1a249775de041618d03e824d96a3e..26700db39669ce3e08b772bae3053350
      const searchInput = page.getByPlaceholder("Search projects...");
      await expect.element(searchInput).toBeVisible();
 +    const projectOption = (name: string) => page.getByRole("option", { name, exact: true });
-
+ 
      await vi.waitFor(() => {
        const items = document.querySelectorAll('[data-slot="combobox-item"]');
 @@ -609,7 +610,7 @@ describe("sidebar render isolation", () => {
@@ -154,14 +154,14 @@ index 32047c8803a1a249775de041618d03e824d96a3e..26700db39669ce3e08b772bae3053350
 +    await expect.element(projectOption("project-095")).toBeVisible();
      await vi.waitFor(() => expect(requestedMenuProjectCwds().size).toBeGreaterThan(0));
      expect(requestedMenuProjectCwds().has("/projects/project-002")).toBe(false);
-
+ 
      await userEvent.type(reopenedSearch, "project-001");
 -    await expect.element(page.getByText("project-001")).toBeVisible();
 +    await expect.element(projectOption("project-001")).toBeVisible();
      await userEvent.clear(reopenedSearch);
 -    await expect.element(page.getByText("project-095")).toBeVisible();
 +    await expect.element(projectOption("project-095")).toBeVisible();
-
+ 
      await userEvent.keyboard("{ArrowDown}{Shift>}{Enter}{/Shift}");
      await vi.waitFor(() =>
 @@ -931,10 +932,12 @@ describe("sidebar settled pagination", () => {
@@ -212,7 +212,7 @@ index b30ce1ea0c6a87035ff614c8a0918acbf06700f4..14f6d1338bfa80d5b650e58d6fe134fa
 +      });
        expect(resolveSidebarDropVerb("active", "working")).toBeNull();
      });
-
+ 
 diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
 index 139827cf5cb966a61f39e234f237654f2c3ec5fa..52c1c4d1f8de74fa1816255dc4b81ab21ec2bde7 100644
 --- a/apps/web/src/components/Sidebar.logic.ts
@@ -278,7 +278,7 @@ index b4ca6304910c1060d4b04f9adb1db19c2832041f..ff3a3595b6912159ad3b355ba36432f8
      ...renderedSettledThreads,
    ];
 @@ -930,7 +930,8 @@ function isOptimisticDropReleased(input: {
-
+ 
  // Build maps in a hook so the compiler can prove they are frozen and cache them.
  function useSidebarLookups(excludedEnvironmentIds: ReadonlySet<EnvironmentId>) {
 -  const projects = useProjects();
@@ -299,7 +299,7 @@ index b4ca6304910c1060d4b04f9adb1db19c2832041f..ff3a3595b6912159ad3b355ba36432f8
    const projectIconFallbacksByKey = useAtomValue(projectIconFallbacksByKeyAtom(groupingSettings));
    const environmentLabelById = new Map(
 @@ -1216,10 +1219,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
-
+ 
    // A selection made under one scope can hold threads the next scope hides.
    // The viewport outlives the scope and does not anchor, so a new list starts at the top.
 -  const setProjectScopeKeys = useStableCallback((keys: readonly string[]) => {
@@ -475,7 +475,7 @@ index 2b563109fe0d11e30da5de9e878d1d715a00593b..2e63bc19306650422a34d58ca8a9d008
  import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 @@ -55,6 +56,8 @@ import { GuestShareIndicator } from "./GuestShareControls";
  import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-
+ 
  interface ChatHeaderProps {
 +  bot?: import("../../yotile-bots/client").BotSummary | undefined;
 +  botActions?: BotHeaderActions;
@@ -484,7 +484,7 @@ index 2b563109fe0d11e30da5de9e878d1d715a00593b..2e63bc19306650422a34d58ca8a9d008
    activeThreadTitle: string;
 @@ -87,6 +90,8 @@ function resolveRenameCommit(input: {
  }
-
+ 
  export const ChatHeader = memo(function ChatHeader({
 +  bot,
 +  botActions,
@@ -515,7 +515,7 @@ index 5d4b2f9171dee07d6fbd7a9bc16ce1521298d86b..f1277dc5e9114bb6d48c4ee44c440548
 --- a/apps/web/src/components/chat/ComposerCommandMenu.tsx
 +++ b/apps/web/src/components/chat/ComposerCommandMenu.tsx
 @@ -32,13 +32,13 @@ import {
-
+ 
  import { type ComposerSlashCommand, type ComposerTriggerKind } from "../../composer-logic";
  import { observeResize } from "~/lib/observeResize";
 +import { MentionModelIcon } from "~/yotile-bots/BotMention";
@@ -528,7 +528,7 @@ index 5d4b2f9171dee07d6fbd7a9bc16ce1521298d86b..f1277dc5e9114bb6d48c4ee44c440548
 -import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
  import { ComposerBanner } from "./ComposerBanner";
  import { resolvePullRequestState } from "../pullRequest/pullRequestPresentation";
-
+ 
 @@ -373,16 +373,7 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
            className="size-4 shrink-0 text-secondary-label"
          />
@@ -553,7 +553,7 @@ index 8eb32739140624737402fddd30a87687414bd70b..75ef234a1bfc4c1e398d780e03c09373
 +++ b/apps/web/src/components/chat/MessagesTimeline.logic.ts
 @@ -605,6 +605,7 @@ function timelineEntryHistoryOrdinal(entry: TimelineEntry | undefined): number |
  }
-
+ 
  type MessagesTimelineRowContent =
 +  | { kind: "bot-topic"; id: string; createdAt: string; title: string; expanded: boolean }
    | {
@@ -569,7 +569,7 @@ index 8eb32739140624737402fddd30a87687414bd70b..75ef234a1bfc4c1e398d780e03c09373
        message: ChatMessage;
 @@ -3421,6 +3423,8 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
    if (a.kind !== b.kind || a.id !== b.id || a.continuesWorkLog !== b.continuesWorkLog) return false;
-
+ 
    switch (a.kind) {
 +    case "bot-topic":
 +      return shallow(a, b);
@@ -588,7 +588,7 @@ index d2f609688003718d26bf91dd2247235a1f8fbe90..e1ab8b68181946136cb70fe3ff4884a9
  import { setReadAloudRevealer } from "../../speech/readAloudHighlight";
 @@ -275,6 +277,7 @@ export interface MessagesTimelineHistoryControls {
  }
-
+ 
  interface MessagesTimelineProps {
 +  botTopics?: boolean;
    pendingApprovals?: ReadonlyArray<PendingApproval>;
@@ -596,7 +596,7 @@ index d2f609688003718d26bf91dd2247235a1f8fbe90..e1ab8b68181946136cb70fe3ff4884a9
    respondingRequestIds?: TimelineRowSharedState["respondingRequestIds"];
 @@ -424,6 +427,7 @@ export function MessagesTimeline(props: MessagesTimelineProps) {
  }
-
+ 
  const ConversationTimeline = memo(function ConversationTimeline({
 +  botTopics = false,
    pendingApprovals = EMPTY_PENDING_APPROVALS,
@@ -615,7 +615,7 @@ index d2f609688003718d26bf91dd2247235a1f8fbe90..e1ab8b68181946136cb70fe3ff4884a9
    const anchorLastUserMessage =
      openAtLastUserMessage &&
 @@ -1193,7 +1200,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
-
+ 
    const gapSeamsByRow = historyGapSeamsByRow(
      historyControls?.gaps,
 -    rows,
@@ -703,7 +703,7 @@ index c5ed19bce0f0c20dfd506c2cfc9f68d2f7cb2b54..f09e7eb70e5e2ecf61c8099b25255404
  } from "./composerSlashCommandSearch";
  import { threadOpens } from "~/state/threadOpens";
 +import { useBotMentionItems } from "~/yotile-bots/mentions";
-
+ 
  const COMPOSER_PULL_REQUEST_LIST_LIMIT = 99;
  const COMPOSER_PULL_REQUEST_RESULT_LIMIT = 12;
 @@ -143,6 +144,7 @@ export function useComposerMenuItems({
@@ -781,13 +781,13 @@ index cc417922ae6c93ac7a36f31094b0a2e91450b634..50102aef9151a5c5380a8008e2ca6abf
    const isEnvironmentScope = scope.environmentIds.length === 1 && environmentId !== null;
    const hasServerTargets = connectedEnvironments.length > 0;
 +  const hostEnvironmentId = useAtomValue(hostEnvironmentIdAtom);
-
+ 
    return (
      <SettingsPageContainer>
 @@ -2762,6 +2765,13 @@ export function MaintenanceSettingsPanel() {
          />
        </SettingsSection>
-
+ 
 +      {isElectron &&
 +        (scope.kind === "all" ||
 +          (scope.kind === "environment" && scope.environmentId === hostEnvironmentId)) && (
@@ -796,61 +796,8 @@ index cc417922ae6c93ac7a36f31094b0a2e91450b634..50102aef9151a5c5380a8008e2ca6abf
 +          </SettingsSection>
 +        )}
        <StorageCleanupSections />
-
+ 
        <SettingsSection id="diagnostics-section" title={gt`Diagnostics`}>
-diff --git a/apps/web/src/components/sidebar/SidebarChrome.tsx b/apps/web/src/components/sidebar/SidebarChrome.tsx
-index 8999090de9354118e5c4dac4ed22401ae9bfbf7c..519496a98e5ee546fc0ecf252762de4fc804e4e7 100644
---- a/apps/web/src/components/sidebar/SidebarChrome.tsx
-+++ b/apps/web/src/components/sidebar/SidebarChrome.tsx
-@@ -25,7 +25,7 @@ import { primaryServerKeybindingsAtom } from "../../state/server";
- import { useWrappedUnopened } from "../../state/wrappedNotice";
- import { cn } from "../../lib/utils";
- import { useIssuesSupported, usePullRequestsSupported } from "../../state/environments";
--import { T3Wordmark } from "../T3Wordmark";
-+import { useYotileText } from "~/yotile-bots/i18n";
- import {
-   resolveEnvironmentIdentificationPillLabel,
-   resolveSidebarStageBackdropVariant,
-@@ -180,11 +180,11 @@ function HistoryNavigationButton({
- }
-
- function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
--  const gt = useGT();
-+  const { text } = useYotileText();
-   const router = useRouter();
-   return (
-     <Link
--      aria-label={gt`T3 Code home`}
-+      aria-label={text("Yotile home", "Yotile 首页")}
-       className={cn(
-         "relative z-10 ml-[var(--workspace-titlebar-content-left)] hidden h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset md:flex",
-         onBackdrop ? "text-white" : "text-foreground",
-@@ -204,17 +204,14 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
-
- function SidebarBrandMark({ onBackdrop }: { onBackdrop: boolean }) {
-   return (
--    <span className="inline-flex min-w-0 items-baseline gap-1 text-sm font-medium tracking-tight">
--      <T3Wordmark aria-label="T3" className="h-[1cap] w-auto shrink-0" />
--      <span
--        className={cn(
--          "truncate [text-box:trim-both_cap_alphabetic] supports-[text-box:trim-both_cap_alphabetic]:py-1",
--          onBackdrop ? "text-white/70" : "text-muted-foreground",
--        )}
--      >
--        {/* oxlint-disable-next-line t3code/no-untranslated-copy -- product wordmark */}
--        {"Code"}
--      </span>
-+    <span
-+      className={cn(
-+        "truncate text-sm font-medium tracking-tight",
-+        onBackdrop ? "text-white" : "text-foreground",
-+      )}
-+    >
-+      {/* oxlint-disable-next-line t3code/no-untranslated-copy -- product wordmark */}
-+      {"Yotile"}
-     </span>
-   );
- }
 diff --git a/apps/web/src/homeDraft.ts b/apps/web/src/homeDraft.ts
 index 1d4c5ddd7be70ac922645dba4df0ff3d4ad68817..c81265758a00a58c4311adc67139d94847c4eae8 100644
 --- a/apps/web/src/homeDraft.ts
@@ -860,7 +807,7 @@ index 1d4c5ddd7be70ac922645dba4df0ff3d4ad68817..c81265758a00a58c4311adc67139d948
  import { environmentSummaries } from "./state/presentation";
  import { resolveThreadRouteTarget } from "./threadRoutes";
 +import { hasRetiredProjectChatId } from "./yotile-bots/retiredProjectChat";
-
+ 
  /** The project whose draft the home page opens. */
  export function pickHomeProject(input: {
 @@ -33,7 +34,9 @@ export function pickHomeProject(input: {
@@ -883,7 +830,7 @@ index 84709c451606416e6fd05b88e40d54a857ac61a5..6205123930c2f775c908fe3c1bfe5a60
  import { environmentServerConfigsAtom } from "../state/server";
  import { readEnvironmentScope } from "../state/session";
 +import { hasRetiredProjectChatId } from "../yotile-bots/retiredProjectChat";
-
+ 
  /** Where a new thread opens when the user named `project` but not a machine. */
  export function readNewThreadProject(project: EnvironmentProject): EnvironmentProject {
 @@ -21,7 +22,7 @@ export function readNewThreadProject(project: EnvironmentProject): EnvironmentPr
@@ -902,7 +849,7 @@ index 8cc8eb23598e50992944b8f3653e488395d255c0..f06cf46d17688233330b207cda3ca14d
 @@ -18,13 +18,62 @@ const webSourceFiles = NodeFS.readdirSync(NodePath.join(repoRoot, "apps/web/src"
    .filter((file) => !file.endsWith(".gen.ts"))
    .map((file) => `apps/web/src/${file}`);
-
+ 
 +// Diagnostics reproduced on the existing overlay.
 +// Keep the upstream check strict and fail on any additional overlay diagnostic.
 +const tryFinally = "(BuildHIR::lowerStatement) Handle TryStatement with a finalizer ('finally') clause";
@@ -962,7 +909,7 @@ index 8cc8eb23598e50992944b8f3653e488395d255c0..f06cf46d17688233330b207cda3ca14d
 +  }).map((error) => error.codeframe ?? error.message);
    expect(bailouts).toEqual([]);
  };
-
+ 
 diff --git a/apps/web/src/routes/_chat.index.tsx b/apps/web/src/routes/_chat.index.tsx
 index c89141730ad03d479571d9d5439e88835040870f..d1e4670943ed1e5c8a6bec86d9d2d3ad1ac4b446 100644
 --- a/apps/web/src/routes/_chat.index.tsx
@@ -977,9 +924,9 @@ index c89141730ad03d479571d9d5439e88835040870f..d1e4670943ed1e5c8a6bec86d9d2d3ad
  import { T, useGT } from "gt-react";
  import { useEffect, useEffectEvent, useRef, useState } from "react";
 @@ -32,6 +32,10 @@ import { expectsPrimaryEnvironment, useEnvironmentShellHasSnapshot } from "../st
-
+ 
  const PRIMARY_STARTUP_TIMEOUT_MS = 5_000;
-
+ 
 +function initialDraftStartState() {
 +  return { failed: false, rejectedProjectKeys: new Set<string>() };
 +}
@@ -995,12 +942,12 @@ index c89141730ad03d479571d9d5439e88835040870f..d1e4670943ed1e5c8a6bec86d9d2d3ad
 -  const [startState, setStartState] = useState({ failed: false, retryRequest: 0 });
 +  const [startState, setStartState] = useState(initialDraftStartState);
 +  const startedAttemptRef = useRef<typeof startState | null>(null);
-
+ 
    // A linked machine's cache can beat primary discovery. Bound the wait in case
    // discovery fails before the primary even has a connection state.
 @@ -71,48 +75,65 @@ function IndexDraftLanding() {
    const timedOut = useDeadlinePassed(waitingForPrimary ? deadline : null);
-
+ 
    const homeProject = pickHomeProject({
 -    projects,
 +    projects:
@@ -1020,7 +967,7 @@ index c89141730ad03d479571d9d5439e88835040870f..d1e4670943ed1e5c8a6bec86d9d2d3ad
 -  const attempt = startState.retryRequest;
 +  const waiting = waitingForPrimary && !timedOut;
 +  const mostRecentProject = waiting ? null : homeProject;
-
+ 
    // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts a draft thread in the most recent project and navigates to it while still on the index
    useEffect(() => {
      // Starting a draft after the user has left would replace the page they picked.
@@ -1071,7 +1018,7 @@ index c89141730ad03d479571d9d5439e88835040870f..d1e4670943ed1e5c8a6bec86d9d2d3ad
 +      if (isStillOnIndex()) setStartState({ ...startState, failed: true });
 +    });
 +  }, [handleNewThread, mostRecentProject, startState]);
-
+ 
 -  if (mostRecentProject !== null) {
 -    return startState.failed ? (
 -      <DraftStartError
@@ -1112,7 +1059,7 @@ index c65ed390288f818bb15f970e553ea6828189e5c0..728de922041aabb8f2f62a227b9bfa6c
  import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
 +import { isElectron } from "../env";
 +import { CleanupNotifications } from "../yotile-bots/CleanupNotifications";
-
+ 
  function ChatRouteLayout() {
    // Render both routes here so draft promotion keeps the same ChatView mounted.
 @@ -26,6 +28,7 @@ function ChatRouteLayout() {
@@ -1164,7 +1111,7 @@ index 2a6f0161308b009083eb2da780a639bb84a1024d..e290bf9e6083fc985d632bdcc19e2bda
 +++ b/apps/web/test/fakeEnvironment.ts
 @@ -237,6 +237,8 @@ function run(
  }
-
+ 
  export interface FakeThread {
 +  readonly launchedFrom?: OrchestrationV2ThreadProjection["thread"]["launchedFrom"];
 +  readonly forkOf?: ThreadId;
@@ -1174,10 +1121,10 @@ index 2a6f0161308b009083eb2da780a639bb84a1024d..e290bf9e6083fc985d632bdcc19e2bda
 @@ -290,7 +292,7 @@ export function threadWithHistory(
    return { id, title: `Thread ${name}`, modelSelection, runs, items };
  }
-
+ 
 -const parentOf = (thread: FakeThread) => thread.sideChatOf ?? thread.providerSubagentOf;
 +const parentOf = (thread: FakeThread) => thread.sideChatOf ?? thread.providerSubagentOf ?? thread.forkOf;
-
+ 
  function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
    const latest = thread.runs.at(-1);
 @@ -313,7 +315,7 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
@@ -1206,7 +1153,7 @@ index 2a6f0161308b009083eb2da780a639bb84a1024d..e290bf9e6083fc985d632bdcc19e2bda
 +    return thread ? Effect.succeed(projectionOf(thread)) : Effect.die(new Error("Unknown fixture thread"));
 +  },
  };
-
+ 
  // Unanswered calls stay pending, like a server that has not replied yet.
 @@ -618,6 +625,7 @@ export function installFakeEnvironment(
    options?: {

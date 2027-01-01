@@ -6,6 +6,7 @@ import {
   loadDeviceKey,
   pairDeviceKey,
 } from "./deviceIdentity";
+import { readDeviceRevocation, writeDeviceRevocation } from "./deviceRevocation";
 import type { AvatarAppearance } from "./avatarAppearance";
 import type { Routine, RoutineInput, RoutineList, RoutineOverview } from "./routineTypes";
 import { forgetContext, requireBlocks } from "./contextDelivery";
@@ -602,15 +603,21 @@ let deviceKey = loadDeviceKey().catch(() => undefined);
 let deviceIdentityRevision = 0;
 let deviceBots: string[] = [];
 let pairedDevice = false;
-let manuallyRevoked = false;
-let autoPairing: Promise<void> | null = null;
+let manuallyRevoked = readDeviceRevocation();
+let deviceRevocationRevision = 0;
+function setManuallyRevoked(revoked: boolean) {
+  manuallyRevoked = revoked;
+  deviceRevocationRevision++;
+  writeDeviceRevocation(revoked);
+}
+let autoPairing: Promise<unknown> | null = null;
 function applyDeviceBots(
   botIds: string[],
   paired: boolean,
   retiredBotIds: string[] = [],
   keyReplaced = false,
 ) {
-  const old = deviceBots;
+  const old = deviceBots ?? [];
   if (
     !keyReplaced &&
     !retiredBotIds.length &&
@@ -629,15 +636,26 @@ function applyDeviceBots(
   }
   for (const listener of identityChanges) listener();
 }
-export async function autoPairLocalDevice() {
-  const { record, botIds } = await autoPairDeviceKey();
+async function installAutomaticPair(explicit: boolean) {
+  const revision = deviceRevocationRevision;
+  const { record, botIds } = await autoPairDeviceKey(
+    () => revision === deviceRevocationRevision && (explicit || !manuallyRevoked),
+    explicit,
+  );
+  if (revision !== deviceRevocationRevision || (!explicit && manuallyRevoked)) return false;
   const retiredBotIds = [...identities.keys()];
   identities.clear();
-  manuallyRevoked = false;
+  if (explicit) setManuallyRevoked(false);
   deviceKey = Promise.resolve(record);
   applyDeviceBots(botIds, true, retiredBotIds, true);
+  return true;
+}
+export async function autoPairLocalDevice() {
+  await installAutomaticPair(true);
 }
 export async function refreshDeviceIdentity() {
+  if (manuallyRevoked) return;
+  const revision = deviceRevocationRevision;
   const current = deviceKey;
   const existing = await current;
   if (existing) {
@@ -648,7 +666,14 @@ export async function refreshDeviceIdentity() {
         undefined,
         5000,
       );
-      if (current === deviceKey) applyDeviceBots(botIds, true);
+      if (
+        Array.isArray(botIds) &&
+        botIds.every((id) => typeof id === "string") &&
+        current === deviceKey &&
+        revision === deviceRevocationRevision &&
+        !manuallyRevoked
+      )
+        applyDeviceBots(botIds, true);
       return;
     } catch (error) {
       if (current !== deviceKey || !(error instanceof BotRequestError && error.status === 401)) {
@@ -662,7 +687,7 @@ export async function refreshDeviceIdentity() {
   }
   if (manuallyRevoked || identities.size > 0) return;
   if (!autoPairing) {
-    autoPairing = autoPairLocalDevice()
+    autoPairing = installAutomaticPair(false)
       .catch(() => {
         /* Daemon may require manual pairing code or be offline; keep manual fallback available. */
       })
@@ -672,20 +697,36 @@ export async function refreshDeviceIdentity() {
   }
   await autoPairing;
 }
+export async function recoverDeviceForTurn() {
+  if (manuallyRevoked || !(await deviceKey)) return false;
+  const revision = deviceRevocationRevision;
+  await refreshDeviceIdentity();
+  return revision === deviceRevocationRevision && !manuallyRevoked && pairedDevice;
+}
 export async function pairLocalDevice(code: string) {
-  const { record, botIds } = await pairDeviceKey(code);
+  const revision = deviceRevocationRevision;
+  const { record, botIds } = await pairDeviceKey(code, () => revision === deviceRevocationRevision);
+  if (revision !== deviceRevocationRevision)
+    throw new Error(pickLocale("Local identity changed. Try again.", "本机身份已变化，请重新操作"));
   const retiredBotIds = [...identities.keys()];
   identities.clear();
-  manuallyRevoked = false;
+  setManuallyRevoked(false);
   deviceKey = Promise.resolve(record);
   applyDeviceBots(botIds, true, retiredBotIds, true);
 }
 export async function revokeLocalDevice() {
-  manuallyRevoked = true;
-  await localRequest("/device/session", "DELETE", undefined, 5000);
-  await forgetDeviceKey();
-  deviceKey = Promise.resolve(undefined);
-  applyDeviceBots([], false);
+  setManuallyRevoked(true);
+  const revision = deviceRevocationRevision;
+  const current = deviceKey;
+  try {
+    await localRequest("/device/session", "DELETE", undefined, 5000);
+  } finally {
+    await forgetDeviceKey();
+    if (current === deviceKey && revision === deviceRevocationRevision) {
+      deviceKey = Promise.resolve(undefined);
+      applyDeviceBots([], false);
+    }
+  }
 }
 export const hasDeviceIdentity = () => pairedDevice;
 

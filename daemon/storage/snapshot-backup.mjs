@@ -3,8 +3,9 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { exportSnapshot, readTree, validateSnapshot } from "./migration.mjs";
-import { assertDisjoint } from "./materializer.mjs";
+import { fileURLToPath } from "node:url";
+import { exportSnapshot, readTree, snapshotDestination, validateSnapshot } from "./migration.mjs";
+import { assertDisjoint, replaceDirectoryAsync } from "./materializer.mjs";
 import { storageError } from "./errors.mjs";
 
 const run = promisify(execFile);
@@ -54,9 +55,41 @@ export function hotBackup(repo, directory, { keep = retention } = {}) {
   return { at: Date.now(), file };
 }
 
+const snapshotTask = fileURLToPath(new URL("./snapshot-task.mjs", import.meta.url));
+
+async function runSnapshotTask(signal, ...args) {
+  signal.throwIfAborted();
+  const { stdout } = await run(process.execPath, [snapshotTask, ...args], {
+    env: {}, signal, timeout: 120_000, killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024,
+  });
+  const { result, error, status, code } = JSON.parse(stdout);
+  if (error) throw storageError(status ?? 500, error, code);
+  return result;
+}
+
+async function backupOnDisk(filename, directory, signal, assertPublishable) {
+  assertDisjoint(filename, directory);
+  await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+  const name = "yotile-" + new Date().toISOString().replaceAll(":", "-") + "-" + randomUUID() + ".db";
+  const dir = await fs.promises.mkdtemp(path.join(directory, ".yotile-backup-"));
+  const pending = path.join(dir, name);
+  const file = path.join(directory, name);
+  try {
+    await runSnapshotTask(signal, "vacuum", filename, pending);
+    const fd = await fs.promises.open(pending, "r");
+    try { await fd.sync(); } finally { await fd.close(); }
+    assertPublishable();
+    fs.renameSync(pending, file);
+  } finally { await fs.promises.rm(dir, { recursive: true, force: true }); }
+  const previous = backupFiles(directory).filter((entry) => entry !== name);
+  for (const old of previous.slice(retention - 1)) await fs.promises.rm(path.join(directory, old), { force: true });
+  return { at: Date.now(), file };
+}
+
 export function createSnapshotBackup({ repo, directory, outDir, remote, ref = "refs/heads/yotile-v2-snapshot",
   intervalMs = 86_400_000, debounceMs = 1500, preserveGit = Boolean(remote), canPublish = () => true }) {
   if (remote && (!outDir || !safeGitRemote(remote) || !safeRef.test(ref))) throw new TypeError("Invalid snapshot Git configuration");
+  const controller = new AbortController();
   let running, pending, closed = false, dirty = false, lastError = null, commit = null, publishedRevision = null;
   let remoteState = remote ? "pending" : "unconfigured";
   if (outDir && preserveGit && fs.lstatSync(path.join(outDir, ".git"), { throwIfNoEntry: false })?.isDirectory()) {
@@ -65,11 +98,25 @@ export function createSnapshotBackup({ repo, directory, outDir, remote, ref = "r
   const previous = backupFiles(directory)[0];
   let lastBackup = previous ? { file: path.join(directory, previous), at: fs.statSync(path.join(directory, previous)).mtimeMs } : null;
 
-  async function once() {
+  function assertPublishable() {
+    controller.signal.throwIfAborted();
     if (!canPublish()) throw storageError(409, "Snapshot publishing is paused");
-    lastBackup = hotBackup(repo, directory);
+  }
+
+  async function once() {
+    assertPublishable();
+    const { filename } = repo;
+    lastBackup = filename === ":memory:" ? hotBackup(repo, directory) : await backupOnDisk(filename, directory, controller.signal, assertPublishable);
     if (!outDir) return;
-    const manifest = exportSnapshot(repo, outDir, { preserveGit });
+    assertPublishable();
+    let manifest;
+    if (filename === ":memory:") manifest = exportSnapshot(repo, outDir, { preserveGit });
+    else {
+      assertDisjoint(filename, outDir);
+      manifest = await replaceDirectoryAsync(outDir, (staging, previous) =>
+        runSnapshotTask(controller.signal, "export", lastBackup.file, staging, previous, String(preserveGit)),
+        { ...snapshotDestination(outDir, { preserveGit }), beforeCommit: assertPublishable });
+    }
     publishedRevision = manifest.revision;
     if (!remote) return;
     await git(outDir, "init", "--quiet");
@@ -85,6 +132,7 @@ export function createSnapshotBackup({ repo, directory, outDir, remote, ref = "r
     if (changed) await git(outDir, "-c", "user.name=Yotile Snapshot", "-c", "user.email=yotile@localhost",
       "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Yotile snapshot " + manifest.revision);
     commit = (await git(outDir, "rev-parse", "HEAD")).stdout.trim();
+    assertPublishable();
     await git(outDir, "push", "--quiet", "--", remote, "HEAD:" + ref);
     remoteState = "pushed";
   }
@@ -118,7 +166,7 @@ export function createSnapshotBackup({ repo, directory, outDir, remote, ref = "r
   return { sync, schedule, status: () => ({ lastBackup, lastError, running: Boolean(running) }),
     overview: () => ({ backups: { latestAt: lastBackup?.at ?? null, count: backupFiles(directory).length, keep: retention },
       snapshot: { configured: Boolean(outDir), remoteState, commit, revision: publishedRevision }, lastError }),
-    close() { closed = true; clearInterval(timer); clearTimeout(pending); } };
+    close() { closed = true; controller.abort(); clearInterval(timer); clearTimeout(pending); } };
 }
 
 export async function followSnapshot(repo, { source, remote, ref = "refs/heads/yotile-v2-snapshot", tempDirectory,

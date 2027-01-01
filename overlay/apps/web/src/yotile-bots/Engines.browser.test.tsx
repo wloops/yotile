@@ -295,7 +295,7 @@ function fixture(data = structuredClone(overview)) {
         return Response.json({ ok: true });
       case "GET /bots/maintenance/cleanup":
         return Response.json({ host: data.deviceId, available: true, canManageHost: data.canManageHost,
-          settings: { enabled: true }, candidates: [], items: [],
+          settings: { enabled: true, projects: [], batchLimit: 5 }, projects: [], candidates: [], items: [],
           estimatedBytes: 0, recovery: null, issues: [],
         });
       case "GET /bots/projects":

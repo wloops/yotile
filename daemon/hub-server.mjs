@@ -35,11 +35,12 @@ export class HubServer {
   #streams = new Set();
   #focusChecks = new Map();
   #timer;
-  constructor({ repo, hosts = "", mutate, acknowledge, roomEvents, hubDeviceId, backupStatus }) {
+  constructor({ repo, hosts = "", mutate, acknowledge, roomEvents, hostContext, hubDeviceId, backupStatus }) {
     this.repo = repo;
     this.mutate = mutate;
     this.acknowledge = acknowledge;
     this.roomEvents = roomEvents;
+    this.hostContext = hostContext;
     this.hubDeviceId = hubDeviceId;
     this.backupStatus = backupStatus;
     this.hosts = new Set(hosts.split(",").map((host) => host.trim().toLowerCase()).filter(Boolean));
@@ -67,7 +68,7 @@ export class HubServer {
         const reauthenticate = () => this.repo.authenticateDevice(authorization);
         const current = reauthenticate();
         if (current?.id !== device.id) throw storageError(401, "Invalid Hub device credential");
-        if (!current.canWrite && body.request?.method !== "GET") throw storageError(403, "Hub device is read-only");
+        if (!current.canWrite && body.request?.method !== "GET") throw storageError(403, "Hub device is read-only", "HUB_DEVICE_READ_ONLY");
         const result = await this.mutate(current, body, reauthenticate);
         return json(res, 200, result);
       }
@@ -83,7 +84,7 @@ export class HubServer {
         const reauthenticate = () => this.repo.authenticateDevice(authorization);
         const current = reauthenticate();
         if (current?.id !== device.id) throw storageError(401, "Invalid Hub device credential");
-        if (!current.canWrite) throw storageError(403, "Hub device is read-only");
+        if (!current.canWrite) throw storageError(403, "Hub device is read-only", "HUB_DEVICE_READ_ONLY");
         return json(res, 200, await this.acknowledge(current, body, reauthenticate));
       }
       if (method === "POST" && url.pathname === "/hub/v1/thread-focus-proof") {
@@ -104,6 +105,10 @@ export class HubServer {
           return json(res, 200, { ok: true, latestRevision: this.repo.latestRevision(), writeRevision: this.repo.latestDocumentRevision(),
             authorizationRevision: this.repo.latestAuthorizationRevision(), readOnly: !device.canWrite, deviceId: device.id,
             hubDeviceId: this.hubDeviceId?.() ?? null, backupStatus: this.backupStatus?.() ?? null });
+        case "/hub/v1/host-context": {
+          if (!this.hostContext) throw storageError(404, "Unknown Hub endpoint");
+          return json(res, 200, await this.hostContext(device));
+        }
         case "/hub/v1/snapshot": {
           const { revision, documents } = this.repo.snapshot();
           return json(res, 200, { manifest: snapshotManifest(revision, documents), documents: documents.map(({ key, kind, content }) =>

@@ -52,8 +52,8 @@ export function cleanupReasonLabel(code: string) {
       "暂无此工作树的结单证据",
     ),
     rebuildable_artifact: pickLocale(
-      "Git-ignored output with verified rebuild evidence",
-      "Git 忽略的产物，已核验重建条件",
+      "Ignored build output with a build script or lockfile. Review its contents before approving.",
+      "Git 忽略的构建产物，具有构建脚本或锁文件。请核对目录内容后再批复。",
     ),
     artifact_rebuild_unverified: pickLocale(
       "Could not verify how to rebuild this directory",
@@ -132,6 +132,10 @@ export function cleanupIssueLabel(issue: string) {
     无法刷新本机清理证据或执行自动回收: [
       "Could not refresh cleanup evidence or run auto-quarantine",
       "无法刷新本机清理证据或执行自动回收",
+    ],
+    自动回收批次数量触发熔断: [
+      "Auto-quarantine paused because the batch limit was exceeded",
+      "自动回收超过每批上限，已暂停",
     ],
   };
   const label = labels[issue];

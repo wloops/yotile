@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { fail } from "../memory-store.mjs";
 import { commandEnv, isInside } from "./disk-check.mjs";
 
@@ -31,7 +32,7 @@ export function privateDirectory(file) {
   return stat;
 }
 
-function assertNoMounts(file, device) {
+export function assertNoMounts(file, device) {
   if (process.platform === "linux") {
     const mounts = fs.readFileSync("/proc/self/mountinfo", "utf8").trim().split("\n");
     for (const line of mounts) {
@@ -56,13 +57,15 @@ function assertNoMounts(file, device) {
   }
 }
 
-function checkedCommand(command, args, env) {
-  const result = spawnSync(command, args, { env, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL", maxBuffer: 2 ** 20 });
-  if (result.status !== 0) fail(409, command === "git" ? "Git 安全操作失败" : "回收区文件操作失败");
-  return result.stdout;
+const run = promisify(execFile);
+async function checkedCommand(command, args, env) {
+  try {
+    const { stdout } = await run(command, args, { env, timeout: 30_000, killSignal: "SIGKILL", maxBuffer: 2 ** 20 });
+    return stdout;
+  } catch { fail(409, command === "git" ? "Git 安全操作失败" : "回收区文件操作失败"); }
 }
 
-function worktreeCommand(operation, from, to, repository, identity, guard) {
+async function worktreeCommand(operation, from, to, repository, identity, commit) {
   if (!entry(repository)?.isDirectory() || isInside(repository, from) || (to && isInside(repository, to)))
     fail(409, "主仓库位置无法核验");
   const env = { ...commandEnv(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ATTR_NOSYSTEM: "1" };
@@ -70,25 +73,26 @@ function worktreeCommand(operation, from, to, repository, identity, guard) {
     "-c", "core.hooksPath=/dev/null", "-c", "core.ignoreStat=false", "-c", "core.untrackedCache=false",
     "-c", "core.ignorecase=false", "-c", "core.filemode=true"];
   const git = (cwd, ...params) => checkedCommand("git", [...args, "-C", cwd, ...params], env);
-  const settings = git(from, "config", "--null", "--name-only", "--list", "--includes");
+  const settings = await git(from, "config", "--null", "--name-only", "--list", "--includes");
   if (settings.split("\0").some((key) => /^(?:filter\.[\s\S]*\.(?:clean|smudge|process)|diff\.external|diff\.[\s\S]*\.(?:command|textconv))$/i.test(key)))
     fail(409, "工作树配置含外部过滤器");
-  const common = (cwd) => git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").trim();
-  if (common(from) !== common(repository)) fail(409, "工作树的主仓库已变更");
-  if (git(from, "rev-parse", "--verify", "HEAD").trim() !== identity.head) fail(409, "工作树 HEAD 已变更");
-  if (git(from, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+  const common = async (cwd) => (await git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")).trim();
+  if (await common(from) !== await common(repository)) fail(409, "工作树的主仓库已变更");
+  if ((await git(from, "rev-parse", "--verify", "HEAD")).trim() !== identity.head) fail(409, "工作树 HEAD 已变更");
+  if (await git(from, "status", "--porcelain=v1", "-z", "--untracked-files=all",
     "--ignored=no", "--ignore-submodules=none")) fail(409, "工作树存在修改或未跟踪文件");
-  const lockPaths = git(from, "rev-parse", "--git-path", "index.lock", "--git-path", "MERGE_HEAD",
+  const lockPaths = await git(from, "rev-parse", "--git-path", "index.lock", "--git-path", "MERGE_HEAD",
     "--git-path", "CHERRY_PICK_HEAD", "--git-path", "REVERT_HEAD", "--git-path", "rebase-merge",
     "--git-path", "rebase-apply", "--git-path", "sequencer", "--git-path", "BISECT_LOG");
-  if (lockPaths.trimEnd().split("\n").some((file) => entry(path.resolve(from, file)))) fail(409, "工作树正在执行 Git 操作");
-  const source = entry(from);
-  if (!source?.isDirectory() || String(source.dev) !== identity.dev || String(source.ino) !== identity.ino)
-    fail(409, "工作树路径已变更");
-  guard();
-  if (to && entry(to)) fail(409, "目的路径已占用");
-  if (operation === "release") git(repository, "worktree", "remove", "--", from);
-  else git(repository, "worktree", "move", "--", from, to);
+  await commit(() => {
+    const source = entry(from);
+    if (!source?.isDirectory() || String(source.dev) !== identity.dev || String(source.ino) !== identity.ino ||
+        (source.mode & 0o022n) || source.uid !== BigInt(process.getuid())) fail(409, "工作树路径已变更");
+    if (lockPaths.trimEnd().split("\n").some((file) => entry(path.resolve(from, file)))) fail(409, "工作树正在执行 Git 操作");
+    if (to && entry(to)) fail(409, "目的路径已占用");
+    return operation === "release" ? git(repository, "worktree", "remove", "--", from) :
+      git(repository, "worktree", "move", "--", from, to);
+  });
 }
 
 // The exclusive rename cannot replace a newly created empty directory and never copies across devices.
@@ -130,7 +134,7 @@ else:
         sys.exit(1)
 `;
 
-export function operateOnAsset(operation, asset, from, to, repository, guard) {
+export async function operateOnAsset(operation, asset, from, to, repository, checkMounts, commit) {
   const source = entry(from);
   if (!source?.isDirectory() || String(source.dev) !== asset.identity.dev || String(source.ino) !== asset.identity.ino ||
       source.uid !== BigInt(process.getuid()) || (source.mode & 0o022n)) fail(409, "资产文件身份已变更");
@@ -139,12 +143,9 @@ export function operateOnAsset(operation, asset, from, to, repository, guard) {
     if (!parent?.isDirectory() || parent.dev !== source.dev) fail(409, "恢复或回收目的地须位于同一文件系统");
     if (entry(to)) fail(409, "目的路径已占用");
   }
-  assertNoMounts(from, source.dev);
-  if (asset.kind === "worktree") worktreeCommand(operation, from, to, repository, asset.identity, guard);
-  else {
-    guard();
-    checkedCommand("python3", ["-I", "-c", fileOperation, from, to ?? "", asset.identity.dev, asset.identity.ino], commandEnv());
-  }
+  await checkMounts(from, source.dev);
+  if (asset.kind === "worktree") await worktreeCommand(operation, from, to, repository, asset.identity, commit);
+  else await commit(() => checkedCommand("python3", ["-I", "-c", fileOperation, from, to ?? "", asset.identity.dev, asset.identity.ino], commandEnv()));
   const after = to && entry(to);
   if (entry(from) || (to && (!after?.isDirectory() || after.dev !== source.dev || after.ino !== source.ino)))
     fail(409, "操作结果无法核验");

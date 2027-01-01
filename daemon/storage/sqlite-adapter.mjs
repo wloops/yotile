@@ -35,6 +35,12 @@ function indexTerms(text) {
   return { tokens, bigrams };
 }
 
+export function assertPrivateDatabase(filename) {
+  const stat = fs.lstatSync(filename);
+  if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) || (process.getuid && stat.uid !== process.getuid()))
+    throw storageError(409, "SQLite database must be a private regular file owned by the local user");
+}
+
 export class SQLiteAdapter {
   #db;
   #write;
@@ -46,9 +52,7 @@ export class SQLiteAdapter {
         try { fs.closeSync(fs.openSync(filename, "wx", 0o600)); }
         catch (error) { if (error.code !== "EEXIST") throw error; }
       }
-      const stat = fs.lstatSync(filename);
-      if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) || (process.getuid && stat.uid !== process.getuid()))
-        throw storageError(409, "SQLite database must be a private regular file owned by the local user");
+      assertPrivateDatabase(filename);
     }
     const db = this.#db = new DatabaseSync(filename, { readOnly, enableForeignKeyConstraints: true, allowExtension: false });
     try {
@@ -220,6 +224,10 @@ export class SQLiteAdapter {
     const order = " ORDER BY environment_id, thread_id";
     if (environmentId === null) return this.#db.prepare(query + order).all(hostId, botId);
     return this.#db.prepare(query + " AND environment_id = ?" + order).all(hostId, botId, environmentId);
+  }
+
+  hostThreadFocuses(hostId) {
+    return this.#db.prepare("SELECT * FROM bot_thread_focus WHERE host_id = ? ORDER BY bot_id, environment_id, thread_id").all(hostId);
   }
 
   deliveryRuns({ projectIds, botId, stage }) {

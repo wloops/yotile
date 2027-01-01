@@ -3996,6 +3996,78 @@ test("PM-071: loopback and Bot Bearer see only schedule counts while management 
   assert.equal((await call(hub.url, "GET", healthPath, undefined, device.header)).status, 401);
 });
 
+test("PM-104: Hub serves loopback reads while off-process backup and Git snapshot staging run", async (t) => {
+  const temp = await temporary(t);
+  const snapshot = path.join(temp, "snapshot");
+  const backups = path.join(temp, "backups");
+  const preload = path.join(temp, "snapshot-fixture.mjs");
+  git(temp, "init", "-q", snapshot);
+  await fs.writeFile(path.join(snapshot, ".git", "fixture"), "preserve Git metadata");
+  await fs.writeFile(preload, [
+    'import fs from "node:fs";',
+    'import childProcesses from "node:child_process";',
+    'import { syncBuiltinESMExports } from "node:module";',
+    'import { DatabaseSync } from "node:sqlite";',
+    'const prepare = DatabaseSync.prototype.prepare;',
+    'DatabaseSync.prototype.prepare = function (sql) {',
+    '  if (sql === "VACUUM INTO ?") throw Error("VACUUM ran in the HTTP process");',
+    '  return prepare.call(this, sql);',
+    '};',
+    'fs.cpSync = () => { throw Error("Snapshot copy ran in the HTTP process"); };',
+    'const original = childProcesses.execFile;',
+    'const custom = Symbol.for("nodejs.util.promisify.custom");',
+    'childProcesses.execFile = function (...args) { return original(...args); };',
+    'childProcesses.execFile[custom] = function (program, args, options) {',
+    '  if (!args[0]?.endsWith("/snapshot-task.mjs")) return original[custom](program, args, options);',
+    '  fs.writeFileSync(new URL("./" + args[1] + ".started", import.meta.url), "");',
+    '  const gate = new URL("./" + args[1] + ".continue", import.meta.url);',
+    '  return new Promise((resolve, reject) => {',
+    '    const interval = setInterval(() => {',
+    '      if (!fs.existsSync(gate) && !options.signal.aborted) return;',
+    '      clearInterval(interval);',
+    '      if (fs.existsSync(new URL("./" + args[1] + ".fail", import.meta.url))) {',
+    '        args = [...args];',
+    '        args[2] += ".missing";',
+    '      }',
+    '      original[custom](program, args, options).then(resolve, reject);',
+    '    }, 10);',
+    '  });',
+    '};',
+    'syncBuiltinESMExports();',
+  ].join("\n"));
+  const daemon = await startDaemon(t, path.join(temp, "bots"), { env: {
+    YOTILE_BOTS_MODE: "hub", YOTILE_BOTS_BACKUP_DIR: backups, YOTILE_BOTS_SNAPSHOT_DIR: snapshot,
+    YOTILE_BOTS_SNAPSHOT_PRESERVE_GIT: "1", NODE_OPTIONS: "--import=" + pathToFileURL(preload).href,
+  } });
+  const signed = await pair(daemon.url.slice(0, -"/bots".length));
+  const published = signed("POST", "/bots/storage/snapshot", { confirmed: true });
+  for (const operation of ["vacuum", "export"]) {
+    const started = path.join(temp, operation + ".started");
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && !await fs.stat(started).catch(() => null)) await delay(20);
+    await fs.stat(started);
+    try {
+      for (const suffix of ["", "/storage/status"]) {
+        const response = await fetch(daemon.url + suffix, { signal: AbortSignal.timeout(2000) });
+        assert.equal(response.status, 200);
+        await response.json();
+      }
+      assert.equal(await fs.stat(path.join(snapshot, ".yotile-snapshot.json")).catch(() => null), null);
+    } finally { await fs.writeFile(path.join(temp, operation + ".continue"), ""); }
+  }
+  assert.equal((await published).snapshot.configured, true);
+  assert.equal(await fs.readFile(path.join(snapshot, ".git", "fixture"), "utf8"), "preserve Git metadata");
+  const files = await fs.readdir(backups);
+  assert.ok(files.length && files.every((filename) => filename.endsWith(".db")));
+  const manifestPath = path.join(snapshot, ".yotile-snapshot.json");
+  const saved = await fs.readFile(manifestPath, "utf8");
+  assert.equal(JSON.parse(saved).format, 1);
+  await fs.writeFile(path.join(temp, "export.fail"), "");
+  await signed("POST", "/bots/storage/snapshot", { confirmed: true }, 500);
+  assert.equal(await fs.readFile(manifestPath, "utf8"), saved);
+  assert.equal((await fs.readdir(temp)).some((name) => name.startsWith(".yotile-stage-")), false);
+});
+
 test("a local host manager can quarantine, undo and remove a clean worktree with cleanup enabled by default", async (t) => {
   const { generateKeyPairSync, sign } = await import("node:crypto");
   const { home, database, repo, tree } = cleanupEvidenceFixture(t);
@@ -4010,7 +4082,39 @@ test("a local host manager can quarantine, undo and remove a clean worktree with
   const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const key = keys.publicKey.export({ type: "spki", format: "der" }).toString("base64");
   await fs.writeFile(path.join(home, "local.json"), JSON.stringify({ version: 1, sync: {}, bots: {}, devices: { [owner]: { key, allBots: true } } }));
-  const daemon = await startDaemon(t, path.join(home, "bots"), { env: { HOME: home, YOTILE_BOTS_T3_DB_PATH: database } });
+  const preload = path.join(home, "cleanup-latency-fixture.mjs");
+  await fs.writeFile(preload, [
+    'import fs from "node:fs";',
+    'import { threadId } from "node:worker_threads";',
+    'import childProcesses from "node:child_process";',
+    'import { syncBuiltinESMExports } from "node:module";',
+    'const readdir = fs.readdirSync;',
+    'fs.readdirSync = (folder, ...args) => {',
+    '  if (String(folder).endsWith("/with-build-outputs") && fs.existsSync(new URL("./delay-release", import.meta.url))) {',
+    '    fs.appendFileSync(new URL("./release-observed", import.meta.url), String(threadId) + "\\n");',
+    '    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 350);',
+    '  }',
+    '  return readdir(folder, ...args);',
+    '};',
+    'const execFile = childProcesses.execFile;',
+    'const custom = Symbol.for("nodejs.util.promisify.custom");',
+    'childProcesses.execFile = (...args) => execFile(...args);',
+    'childProcesses.execFile[custom] = (file, args, options) => {',
+    '  if (file !== "git" || !args.includes("worktree") || !args.includes("remove")) return execFile[custom](file, args, options);',
+    '  fs.writeFileSync(new URL("./remove-started", import.meta.url), "");',
+    '  return new Promise((resolve, reject) => {',
+    '    const gate = new URL("./remove-continue", import.meta.url);',
+    '    const timer = setInterval(() => {',
+    '      if (!fs.existsSync(gate)) return;',
+    '      clearInterval(timer);',
+    '      execFile[custom](file, args, options).then(resolve, reject);',
+    '    }, 10);',
+    '  });',
+    '};',
+    'syncBuiltinESMExports();',
+  ].join("\n"));
+  const daemon = await startDaemon(t, path.join(home, "bots"), { env: { HOME: home, YOTILE_BOTS_T3_DB_PATH: database,
+    NODE_OPTIONS: "--import=" + pathToFileURL(preload).href } });
   const storageStatus = await (await daemon.call("GET", "/storage/status")).json();
   assert.equal(storageStatus.storage, "sqlite");
   assert.equal(storageStatus.mode, "standalone");
@@ -4061,7 +4165,33 @@ test("a local host manager can quarantine, undo and remove a clean worktree with
   assert.equal(git(source, "rev-parse", "HEAD"), merged);
   const second = await quarantine(await signed("GET"));
   await signed("POST", "/release", { id: second.id, confirmed: false }, 400);
-  await signed("POST", "/release", { id: second.id, confirmed: true });
+  await fs.writeFile(path.join(home, "delay-release"), "");
+  let released = false;
+  const release = signed("POST", "/release", { id: second.id, confirmed: true }).finally(() => { released = true; });
+  async function probeDuringRelease(marker) {
+    const deadline = performance.now() + 5000;
+    const file = path.join(home, marker);
+    while (performance.now() < deadline && !await fs.stat(file).catch(() => null)) await delay(10);
+    await fs.stat(file);
+    assert.equal(released, false);
+    for (const route of ["", "/storage/status"]) {
+      const response = await fetch(daemon.url + route, { signal: AbortSignal.timeout(1000) });
+      assert.equal(response.status, 200);
+      await response.json();
+    }
+  }
+  try {
+    await probeDuringRelease("release-observed");
+    await probeDuringRelease("remove-started");
+    assert.equal((await signed("GET")).items[0].pending, "release");
+    await signed("POST", "/settings", { enabled: false, confirmed: true }, 409);
+  } finally {
+    await fs.writeFile(path.join(home, "remove-continue"), "");
+    await release;
+  }
+  const threads = (await fs.readFile(path.join(home, "release-observed"), "utf8")).trim().split("\n");
+  assert.ok(threads.length >= 2, "release ran evidence inventory and final mount checks");
+  assert.ok(threads.every((thread) => Number(thread) > 0), "both directory checks ran outside the request thread");
   await assert.rejects(fs.stat(second.moved), { code: "ENOENT" });
   assert.ok(!git(repo, "worktree", "list", "--porcelain").includes(second.moved));
   assert.equal((await signed("GET")).items[0].state, "purged");

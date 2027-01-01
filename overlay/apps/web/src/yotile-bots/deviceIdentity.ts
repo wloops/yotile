@@ -1,4 +1,5 @@
 import { pickLocale } from "./i18n";
+import { readDeviceRevocation } from "./deviceRevocation";
 
 interface DeviceKey {
   id: string;
@@ -44,6 +45,8 @@ async function generateAndRegister(
   endpoint: string,
   payload: (key: string) => Record<string, string>,
   errorMessage: string,
+  accept: () => boolean,
+  allowRevoked: boolean,
 ) {
   const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, [
     "sign",
@@ -62,11 +65,18 @@ async function generateAndRegister(
   if (!response.ok) throw new Error(errorMessage);
   const { id, botIds } = (await response.json()) as { id: string; botIds: string[] };
   const record = { id, privateKey: keys.privateKey };
+  const superseded = () => (!allowRevoked && readDeviceRevocation()) || !accept();
+  if (superseded()) throw new Error(pickLocale("Device pairing was superseded", "设备配对已被更新的操作取代"));
   await storeKey("write", record);
+  // Revocation can land while IndexedDB is committing. Never leave a late key usable on disk.
+  if (superseded()) {
+    await storeKey("write");
+    throw new Error(pickLocale("Device pairing was superseded", "设备配对已被更新的操作取代"));
+  }
   return { record, botIds };
 }
 
-export function pairDeviceKey(code: string) {
+export function pairDeviceKey(code: string, accept: () => boolean = () => true) {
   return generateAndRegister(
     "/bots/device/pair",
     (key) => ({ code, key }),
@@ -74,10 +84,12 @@ export function pairDeviceKey(code: string) {
       "Device pairing failed. Check the one-time pairing code.",
       "设备配对失败，请核对本机一次性配对码",
     ),
+    accept,
+    true,
   );
 }
 
-export function autoPairDeviceKey() {
+export function autoPairDeviceKey(accept: () => boolean = () => true, explicit = false) {
   return generateAndRegister(
     "/bots/device/auto-pair",
     (key) => ({ key }),
@@ -85,6 +97,8 @@ export function autoPairDeviceKey() {
       "Automatic pairing failed. Check that the local Yotile service is running.",
       "本机自动配对失败，请确认本机 Yotile 服务正在运行",
     ),
+    accept,
+    explicit,
   );
 }
 
@@ -95,7 +109,13 @@ export async function deviceProof(
   raw: string,
   signal: AbortSignal,
 ) {
-  const response = await fetch(daemonOrigin() + "/bots/device/challenge", {
+  if (readDeviceRevocation() && !(method === "DELETE" && path === "/bots/device/session"))
+    throw new Error(pickLocale("The local device identity was revoked", "本机设备身份已撤销"));
+  const localTurn = /\/turn$/.test(path) && !/\"remote\"\s*:\s*true/.test(raw);
+  const localAck = /\/context\/ack$/.test(path) && !/\"remote\"\s*:\s*true/.test(raw);
+  const localRead = method === "GET" && !/(?:thread-focus|rooms|revisions|delivery-runs|kernel\/freezes|bots\/search)/.test(path);
+  const challenge = localRead ? "?local=1" : localTurn || localAck ? "?preferLocal=1" : "";
+  const response = await fetch(daemonOrigin() + "/bots/device/challenge" + challenge, {
     redirect: "error",
     credentials: "omit",
     cache: "no-store",

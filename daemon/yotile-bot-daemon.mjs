@@ -8,6 +8,7 @@ import os from "node:os";
 import { randomUUID, createHash } from "node:crypto";
 
 import { createDeviceIdentity } from "./device-identity.mjs";
+import { mergeHostContext } from "./host-context-mirror.mjs";
 import { botModelOptions } from "./bot-model-options.mjs";
 import { emptyDiskCheckReport } from "./maintenance/disk-check.mjs";
 import { SPACE_ID, createSpacesStore, readSpaceMembership } from "./spaces-store.mjs";
@@ -250,6 +251,7 @@ function hostState(deviceId, request) {
   return { deviceId, existing, state, projectKeys: request.projectKeys,
     nativeBindingVerified: request.nativeBindingVerified === true, threadFocusTarget: request.threadFocusTarget,
     binding: change, nativeTurnTarget: request.nativeTurnTarget, nativeTurnError: request.nativeTurnError,
+    previousContext: request.previousContext,
     nativeEnvironmentId: request.nativeEnvironmentId ?? existing.nativeEnvironmentId,
     observesDelivery: request.observesDelivery === true };
 }
@@ -257,6 +259,33 @@ function saveHostState(view) {
   const { deviceId, existing, state } = view;
   if (JSON.stringify(existing) !== JSON.stringify(state)) saveLocal({ ...currentLocal(), hubHosts: { ...currentLocal().hubHosts, [deviceId]: state } });
 }
+
+const contextKey = (environmentId, threadId) => sha256(JSON.stringify([environmentId, threadId]));
+function hostContextSnapshot(deviceId, target) {
+  const revision = storage.repo.latestRevision();
+  const ledger = currentLocal().hubHosts?.[deviceId]?.contextV1 ?? { version: 1, threads: {}, scopes: {} };
+  if (!target) return { complete: true, revision, contextV1: ledger, threadFocuses: storage.repo.hostThreadFocuses(deviceId) };
+  const key = contextKey(target.environmentId, target.threadId);
+  const threads = Object.hasOwn(ledger.threads ?? {}, key) ? { [key]: ledger.threads[key] } : {};
+  const scopes = Object.hasOwn(ledger.scopes ?? {}, key) ? { [key]: ledger.scopes[key] } : {};
+  return { complete: false, revision, key, contextV1: { version: 1, threads, scopes },
+    focusTarget: { bot_id: target.botId, environment_id: target.environmentId },
+    threadFocuses: storage.repo.threadFocuses(deviceId, target.botId, target.environmentId) };
+}
+function localContextBoundary(environmentId, threadId) {
+  const ledger = currentLocal().contextV1;
+  const key = contextKey(environmentId, threadId);
+  const row = ledger?.threads?.[key], scope = ledger?.scopes?.[key];
+  if (row === undefined && scope === undefined) return undefined;
+  return { version: 1, threads: row?.blocked ? { [key]: { blocked: true } } : {}, scopes: { [key]: scope } };
+}
+function mirrorHostContext(snapshot) {
+  const next = mergeHostContext(currentLocal(), snapshot);
+  if (!next) return;
+  saveLocal({ ...next, hubContextHostId: storage.status().hostId ?? null,
+    hubContextConfigId: storage.status().hostConfigId ?? null });
+}
+if (storage.client) storage.client.onHostContext = mirrorHostContext;
 
 const bindings = { environmentId: null, projectId: null, threadId: null };
 function projectKey(project, cache) {
@@ -563,6 +592,7 @@ function update(dir, body, controlled) {
 const deviceRequest = Symbol("device request");
 const requestBody = Symbol("signed body");
 const relayed = Symbol("relayed Hub request");
+const cachedLocalTurn = Symbol("cached local turn");
 const deliverySync = Symbol("delivery Tracker writeback");
 const deviceIdentity = createDeviceIdentity({
   load: () => currentLocal().devices ?? {}, save: (devices) => saveLocal({ ...currentLocal(), devices, devicePairingEnabled: true }),
@@ -1319,7 +1349,9 @@ function authorizeTurn(who, { history = false, ignoreTopic = false, onRoomLaneMi
   const requestedSpace = room ? room.spaceId : bot.spaceId;
   const spaceVisible = authenticated && requestedSpace && bot.spaceId === requestedSpace &&
     recipients.every((id) => load(directory(id)).spaceId === requestedSpace);
-  const threadFocus = authenticated && channel === "private" ? storage.repo.threadFocus(projectHost(), environmentId, threadId) : null;
+  const threadFocus = authenticated && channel === "private" ? storage.replica && !hostView()
+    ? (currentLocal().hubThreadFocuses ?? []).find((row) => row.bot_id === bot.id && row.environment_id === environmentId && row.thread_id === threadId) ?? null
+    : storage.repo.threadFocus(projectHost(), environmentId, threadId) : null;
   if (threadFocus && threadFocus.bot_id !== bot.id) fail(409, "会话绑定不一致");
   return {
     bot, accessScope: JSON.stringify([authenticated, room?.spaceId, ignoreTopic ? null : room?.topicId, room?.audienceEpoch, [...recipients].sort()]),
@@ -1672,7 +1704,7 @@ function rememberFromChat(req, id, body) {
     name, path: target === "bot" ? "MEMORY.md" : snapshot.path, added: !exists };
 }
 
-function prepareContext(data, receiver, query, providedText, crossHost = false, previousContext) {
+function prepareContext(data, receiver, query, providedText, crossHost = false, previousContext, observeDelivery = true) {
   if (data.contextVersion != null && data.contextVersion !== 1) fail(400, "不支持的 contextVersion");
   const signals = data.signals ?? {};
   if (typeof signals !== "object" || Array.isArray(signals)) fail(400, "无效 signals");
@@ -1684,7 +1716,7 @@ function prepareContext(data, receiver, query, providedText, crossHost = false, 
   return contextV1.prepare({ ...receiver, contextVersion: receiver.authenticated ? data.contextVersion : undefined,
     contextEpoch: data.contextEpoch,
     ...(receiver.channel === "private" && { messageId: data.messageId }), query: typeof query === "string" ? query.slice(0, 2000) : "",
-    ...(crossHost && { observeDelivery: false }),
+    ...((crossHost || !observeDelivery) && { observeDelivery: false }),
     runtime: receiver.remote || crossHost ? "当前在远端设备执行。通过目标设备核对工作区和分支，再执行任务。" : "",
     signals: { primaryProjectId: signals.primaryProjectId, referencedProjectId: signals.referencedProjectId,
       taskId: signals.taskId, relatedProjectIds: related, continuation: signals.continuation === true,
@@ -1799,11 +1831,10 @@ async function initializeCleanup() {
   if (!host) return null;
   const evidenceUrl = new URL("./maintenance/cleanup-evidence.mjs", import.meta.url);
   const evidence = fs.existsSync(evidenceUrl) ? await import(evidenceUrl.href) : {};
-  const options = { home, host };
+  const worker = evidence.collectCleanupEvidence && (await import("./maintenance/cleanup-worker.mjs")).cleanupWorker({ home, host });
   return startCleanupService({ home, host,
     worktreesRoot: path.join(path.dirname(path.dirname(t3DatabasePath(home))), "worktrees"),
-    inspect: evidence.createCleanupInspector?.(options),
-    collect: evidence.collectCleanupEvidence && (() => evidence.collectCleanupEvidence(options)),
+    inspect: worker?.inspect, collect: worker?.collect, closeEvidence: worker?.close,
     authorizeOwner: isCleanupOwner, authorizeAutomation: () => !cleanupOwner || isCleanupOwner(cleanupOwner),
     protectedRoots: [publicRoot, root, storage.filename],
   });
@@ -2650,6 +2681,8 @@ async function handleRequest(req, res) {
       const botId = turn[1];
       const authenticated = turnIdentity(req, botId, { interactive: true });
       const data = await payload(req);
+      if (req[cachedLocalTurn] && !authenticated) fail(401, "离线私聊需要已配对的本机客户端或 Bot 凭据");
+      if (req[cachedLocalTurn] && data.contextVersion !== 1) fail(403, "离线私聊需要已授权的 V1 上下文");
       const channel = data.channel ?? "private";
       if (channel === "schedule") fail(403, scheduleDeferred);
       if (channel !== "private") fail(400, "无效会话类型");
@@ -2675,13 +2708,22 @@ async function handleRequest(req, res) {
             (remote || !targetBot.projectId) ? "yotile-bot-project-" + botId : data.projectId,
         };
         const access = authorizeTurn({ ...receiver, projectId: receiver.projectId ?? null });
+        if (req[cachedLocalTurn]) {
+          const key = contextKey(environmentId, data.threadId);
+          saveLocal({ ...currentLocal(), hubContextDirty: [...new Set([...(currentLocal().hubContextDirty ?? []), key])] });
+        }
         if (data.projectId == null) verifyNativeTurnThread(targetBot, receiver);
         if (data.remember !== undefined) fail(403, "请使用带明确归属、确认和版本的记忆写入接口");
         if (typeof data.messageId === "string" && data.messageId.length > 256) fail(400, "无效 messageId");
-        const context = await prepareContext(data, receiver, data.query, undefined, crossHost, previousContext);
+        const context = await prepareContext(data, receiver, data.query, undefined, crossHost, previousContext ?? hostView()?.previousContext, !req[cachedLocalTurn]);
         return { ...context, ...(crossHost && { threadHostVerified: true }),
           ...(access.legacyPrivate ? await legacyPrivateSnapshot(targetBot, data.query, remote) : {}), remembered: null };
       });
+      if (req[cachedLocalTurn] && snapshot.context?.deliveryId) {
+        const record = { deliveryId: snapshot.context.deliveryId, botId, environmentId, threadId: data.threadId };
+        saveLocal({ ...currentLocal(), hubOfflineDeliveries: [...(currentLocal().hubOfflineDeliveries ?? []).filter((row) =>
+          row.deliveryId !== record.deliveryId), record].slice(-512) });
+      }
       return json(200, snapshot);
     }
     const match = /^\/bots\/([a-f0-9-]+)$/.exec(req.url);
@@ -2810,26 +2852,45 @@ async function sqliteHttp(req, res) {
     // Apply the existing Host, Origin, and Fetch Metadata gates before deciding where to run a request.
     validateLocalHeaders(req, probe);
     const hasBody = req.headers["transfer-encoding"] || Number(req.headers["content-length"]) > 0;
-    if (cleanupRoute.test(url.pathname) || effect === "sync" || effect === "snapshot") return await handleRequest(req, res);
+    const raw = hasBody ? await rawPayload(req, req.url.endsWith("/media") ? 16_000_000 : 2_000_000) : Buffer.alloc(0);
+    const copy = requestWithBody(req, raw);
+    const turnRoute = /^\/bots\/[a-f0-9-]{36}\/turn$/.test(url.pathname);
+    const turnBody = turnRoute && req.method === "POST" && req.headers["content-type"]?.split(";")[0] === "application/json" ? parseRelayBody(raw) : null;
+    const nativeEnvironment = currentNativeEnvironment();
+    const localTurn = Boolean(storage.client && turnBody && turnBody.remote !== true && turnBody.environmentId === nativeEnvironment);
+    const ackBody = url.pathname === "/bots/context/ack" && req.method === "POST" && req.headers["content-type"]?.split(";")[0] === "application/json" ? parseRelayBody(raw) : null;
+    const localAck = Boolean(storage.client && ackBody && (currentLocal().hubOfflineDeliveries ?? []).some((delivery) =>
+      delivery.deliveryId === ackBody.deliveryId && delivery.botId === ackBody.botId && delivery.environmentId === nativeEnvironment));
+    const localContext = localTurn || localAck;
+    if (cleanupRoute.test(url.pathname) || effect === "sync" || effect === "snapshot") return await handleRequest(copy, res);
     if (storage.replica && effect !== "read" && effect !== "device") {
       if (!storage.client) throw runtimeModule.replicaOffline();
-      await storage.client.refresh();
-      const { readOnly, degraded } = storage.status();
-      if (readOnly) {
-        if (!degraded && req.method === "PUT" && runtimeModule.threadFocusRoute.test(url.pathname))
-          throw storageError(403, "发起设备只读", "THREAD_FOCUS_READ_ONLY");
-        throw runtimeModule.replicaOffline();
+      // A paired local private turn and its cached ACK can stay host-local while the Hub is unavailable.
+      // Remote turns, rooms and controlled writes keep the existing fail-closed path.
+      if (localContext) void storage.client.refresh().catch(() => {});
+      else {
+        await storage.client.refresh();
+        const { readOnly, degraded } = storage.status();
+        if (readOnly) {
+          if (!degraded && req.method === "PUT" && runtimeModule.threadFocusRoute.test(url.pathname))
+            throw storageError(403, "发起设备只读", "THREAD_FOCUS_READ_ONLY");
+          throw runtimeModule.replicaOffline();
+        }
       }
     }
     if (storage.client && effect === "read" && !url.pathname.startsWith("/bots/device/")) {
-      await storage.client.refresh().catch(() => {});
+      void storage.client.refresh().catch(() => {});
     }
     if (storage.client && req.method === "GET" && url.pathname === "/bots/device/challenge") {
       let nonce;
-      try {
-        const result = await storage.client.mutate({ method: "GET", url: req.url, authorization: "", contentType: "", body: "" });
-        nonce = JSON.parse(Buffer.from(result.body, "base64")).nonce;
-      } catch { /* Cached reads use a local challenge while disconnected. */ }
+      const preferLocal = url.searchParams.has("preferLocal") && storage.status().degraded;
+      if (!url.searchParams.has("local") && !preferLocal) {
+        try {
+          const result = await storage.client.mutate({ method: "GET", url: "/bots/device/challenge", authorization: "", contentType: "", body: "" },
+            url.searchParams.has("preferLocal") ? { signal: AbortSignal.timeout(250) } : undefined);
+          nonce = JSON.parse(Buffer.from(result.body, "base64")).nonce;
+        } catch { /* Local conversations do not wait for a slow Hub challenge. */ }
+      }
       replay(res, challengeResponse(probe, deviceIdentity.nonce(nonce)));
       return;
     }
@@ -2838,15 +2899,15 @@ async function sqliteHttp(req, res) {
       url.pathname === "/bots/revisions" ||
       focusRoute || runtimeModule.textRevisionRoute.test(url.pathname);
     const relayedControl = effect === "control" && !url.pathname.startsWith("/bots/storage/devices/");
-    const shouldRelay = storage.client && (effect === "data" || relayedControl || (effect === "context" && !url.pathname.endsWith("/memory/sleep/preview")) ||
+    const shouldRelay = storage.client && !localAck && (!localTurn || (!storage.status().degraded && !storage.status().readOnly)) &&
+      (effect === "data" || relayedControl || (effect === "context" && !url.pathname.endsWith("/memory/sleep/preview")) ||
       (effect === "read" && cachedRoute && !storage.status().degraded && Boolean(req.headers.authorization)));
-    const raw = hasBody ? await rawPayload(req, req.url.endsWith("/media") ? 16_000_000 : 2_000_000) : Buffer.alloc(0);
-    const copy = requestWithBody(req, raw);
+    if (localTurn) copy[cachedLocalTurn] = true;
     if (shouldRelay) {
       const authorization = req.headers.authorization ?? "";
       let registration, pairedId;
       if (authorization.startsWith("YotileDevice ")) {
-        const id = deviceIdentity.authenticate(authorization, req.method, req.url, raw, null, { consume: effect !== "read" });
+        const id = deviceIdentity.authenticate(authorization, req.method, req.url, raw, null, { consume: effect !== "read" && !localTurn });
         pairedId = id;
         const entry = currentLocal().devices[id];
         registration = { id, key: entry.key, allBots: entry.allBots === true, botIds: entry.botIds };
@@ -2889,18 +2950,31 @@ async function sqliteHttp(req, res) {
         try { for await (const chunk of upstream.body) if (!res.write(chunk)) break; } finally { res.end(); }
         return;
       }
+      const cachedContextResponse = async () => {
+        if (localTurn) copy[cachedLocalTurn] = true;
+        const cached = await runStorageRequest(copy, { writes: false,
+          actor: () => copy[deviceRequest] ? "device:" + copy[deviceRequest] : "daemon:local" });
+        if (storage.status().degraded) markDegraded(cached);
+        return replay(res, cached);
+      };
       let result;
       try {
         result = await storage.client.mutate({ method: req.method, url: req.url, authorization, binding, projectKeys: projectPlan?.keys, threadFocusTarget, ...nativeTurnProof,
           ...(nativeBindingVerified && { nativeBindingVerified }),
           ...(nativeEnvironmentId && { nativeEnvironmentId }),
+          ...(localTurn && { localContextMirror: true, previousContext: localContextBoundary(turnEnvironment, turnThread) }),
           ...(deliveryQueue && url.pathname.endsWith("/turn") && { observesDelivery: true }),
           contentType: req.headers["content-type"] ?? "", body: raw.toString("base64") }, { registration,
           signal: effect === "control" && runtimeModule.deliveryRoute.test(url.pathname) ? AbortSignal.timeout(15_000) : undefined });
       } catch (error) {
+        if (localContext && error.code === "HUB_OFFLINE_READ_ONLY") return await cachedContextResponse();
+        if (localTurn && pairedId) deviceIdentity.consume(authorization);
         if (effect !== "read" || error.code !== "HUB_OFFLINE_READ_ONLY") throw error;
         result = { status: 503 };
       }
+      if (localTurn && result.status === 403 && relayResultCode(result) === "HUB_DEVICE_READ_ONLY") return await cachedContextResponse();
+      if (localTurn && pairedId) deviceIdentity.consume(authorization);
+      if (result.hostContext) mirrorHostContext(result.hostContext);
       if ((effect === "data" || runtimeModule.textRevisionRoute.test(url.pathname)) && result.status < 400)
         await storage.client.refresh().catch(() => {});
       if (result.status === 503 && storage.status().degraded && effect === "read") {
@@ -2999,6 +3073,9 @@ async function runStorageRequest(req, options, setup, host) {
 function parseRelayBody(raw) {
   try { return JSON.parse(raw); } catch { return null; }
 }
+function relayResultCode(result) {
+  try { return JSON.parse(Buffer.from(result.body, "base64").toString()).code; } catch { return undefined; }
+}
 
 function agentNativeTurnProof(botId, receiver) {
   try {
@@ -3085,6 +3162,7 @@ function registerAgentKey(device, req, registration) {
 }
 
 const hub = storage.mode === "hub" ? new hubProtocol.HubServer({ repo: storage.repo, hosts: process.env.YOTILE_BOTS_HUB_HOSTS, hubDeviceId,
+  async hostContext(device) { return storage.transact(() => hostContextSnapshot(device.id)); },
   backupStatus() {
     const { backups, snapshot, lastSnapshotError, counts } = storage.managementStatus();
     return { backups, snapshot, lastSnapshotError, activeDeviceCount: counts.active_hub_devices };
@@ -3136,6 +3214,14 @@ const hub = storage.mode === "hub" ? new hubProtocol.HubServer({ repo: storage.r
       if (required(request.threadFocusTarget.projectId, 256, "T3 projectId") !== request.threadFocusTarget.projectId)
         fail(400, "Invalid Agent thread project");
     }
+    if (request.localContextMirror !== undefined || request.previousContext !== undefined) {
+      const botId = /^\/bots\/([a-f0-9-]{36})\/turn$/.exec(pathname)?.[1];
+      const body = parseRelayBody(raw);
+      if (request.localContextMirror !== true || request.method !== "POST" || !botId || !request.nativeEnvironmentId ||
+          body?.remote === true || body?.environmentId !== request.nativeEnvironmentId ||
+          (request.previousContext !== undefined && (!request.previousContext || typeof request.previousContext !== "object" || Array.isArray(request.previousContext))))
+        fail(400, "Invalid Agent local context mirror");
+    }
     if (request.nativeTurnTarget !== undefined || request.nativeTurnError !== undefined) {
       const botId = /^\/bots\/([a-f0-9-]{36})\/turn$/.exec(pathname)?.[1];
       if (request.method !== "POST" || !botId || !request.nativeEnvironmentId ||
@@ -3175,14 +3261,24 @@ const hub = storage.mode === "hub" ? new hubProtocol.HubServer({ repo: storage.r
     () => {
       const current = reauthenticate();
       if (current?.id !== device.id) fail(401, "Invalid Hub device credential");
-      if (!current.canWrite && effect !== "read") fail(403, "Hub device is read-only");
+      if (!current.canWrite && effect !== "read") throw storageError(403, "Hub device is read-only", "HUB_DEVICE_READ_ONLY");
       assertAgentEnvironment(device.id, request.nativeEnvironmentId);
       if (registration) registerAgentKey(device, req, registration);
     }, () => hostState(device.id, runtimeModule.threadFocusRoute.test(pathname)
       ? { threadFocusTarget: request.threadFocusTarget, nativeEnvironmentId: request.nativeEnvironmentId } : request));
     if (effect === "control" && result.status < 400 && runtimeModule.textRevisionRoute.test(pathname)) await storage.refreshProjection().catch(() => {});
+    const body = parseRelayBody(raw);
+    const turnBot = /^\/bots\/([a-f0-9-]{36})\/turn$/.exec(pathname)?.[1];
+    const focusBot = request.method === "PUT" ? runtimeModule.threadFocusRoute.exec(pathname)?.[1] : null;
+    const mirrorCandidate = request.localContextMirror === true && turnBot ? { botId: turnBot, environmentId: body.environmentId, threadId: body.threadId } :
+      focusBot ? { botId: focusBot, environmentId: body?.environmentId, threadId: body?.threadId } : null;
+    const mirrorTarget = mirrorCandidate && typeof mirrorCandidate.environmentId === "string" && typeof mirrorCandidate.threadId === "string" ? mirrorCandidate : null;
+    let responseError;
+    try { responseError = JSON.parse(result.body.toString()).error; } catch { /* Non-JSON responses do not settle a context boundary. */ }
     return { status: result.status, contentType: result.headers.get("content-type") ?? null,
-      body: result.body.toString("base64") };
+      body: result.body.toString("base64"),
+      ...(mirrorTarget && { hostContext: { ...hostContextSnapshot(device.id, mirrorTarget),
+        settled: request.localContextMirror === true && (result.status < 400 || (result.status === 409 && responseError === "CONTEXT_ISOLATION_REQUIRED")) } }) };
   },
 }) : null;
 if (hub) storage.onChange(() => hub.notify());

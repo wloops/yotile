@@ -65,7 +65,8 @@ function fixture(patch?: Partial<CleanupStatus>): CleanupStatus {
     host,
     available: true,
     canManageHost: true,
-    settings: { enabled: false },
+    settings: { enabled: false, projects: [], batchLimit: 5 },
+    projects: [{ projectId, path: "/fixture/sample", eligible: true }],
     candidates: [],
     items: [],
     estimatedBytes: 2 ** 30,
@@ -86,7 +87,7 @@ function transport(status: () => unknown, mutate: (path: string, body: unknown) 
   });
 }
 
-it("uses one automatic cleanup switch, reveals evidence, and submits only selected eligible assets", async () => {
+it("reads project and switch state back, reveals evidence, and submits only selected eligible assets", async () => {
   const green = { ...candidate("green", "green", false), bytes: 2 ** 29 };
   const yellow = candidate("yellow", "yellow", true);
   const other = { ...candidate("other-yellow", "yellow", true), bytes: null };
@@ -135,13 +136,16 @@ it("uses one automatic cleanup switch, reveals evidence, and submits only select
   await view.getByText("展开证据", { exact: true }).first().click();
   await expect.element(view.getByText(/"schema": "v5"/).first()).toBeVisible();
 
-  expect(view.getByRole("switch").elements()).toHaveLength(1);
-  await expect.element(view.getByText("自动回收选项", { exact: true })).not.toBeInTheDocument();
+  const project = view.getByRole("switch", { name: "/fixture/sample" });
+  await project.click();
+  await expect.element(project).toBeChecked();
   const global = view.getByRole("switch", { name: "自动回收总开关" });
   await global.click();
   await expect.element(global).toBeChecked();
   expect(writes).toHaveBeenCalledWith("/settings", {
     enabled: true,
+    projects: [projectId],
+    batchLimit: 5,
     confirmed: true,
   });
 
@@ -236,7 +240,7 @@ it("closes write controls when the local Owner is unavailable or the backend res
 });
 
 it("notifies outside settings when the ledger reports a move and can restore from the toast", async () => {
-  let status = fixture({ settings: { enabled: true } });
+  let status = fixture({ settings: { enabled: true, projects: [projectId], batchLimit: 5 } });
   const writes = vi.fn(() => {
     status = {
       ...status,

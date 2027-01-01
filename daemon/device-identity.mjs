@@ -59,6 +59,10 @@ export function createDeviceIdentity({ load, save, consumePairing, listBotIds })
     const entry = { key: canonicalPublicKey(key) };
     validate(proof, method, url, raw, audience, (requested) => requested === id ? entry : null);
   }
+  function consume(proof) {
+    const nonce = /^YotileDevice [a-f0-9-]{36} ([a-f0-9-]{36}) [A-Za-z0-9+/=]{88}$/.exec(proof)?.[1];
+    if (nonce) challenges.delete(nonce);
+  }
   function scope(id, { interactive = false } = {}) {
     const entry = load()[id];
     if (!entry) fail(401, "设备已撤销");
@@ -76,5 +80,5 @@ export function createDeviceIdentity({ load, save, consumePairing, listBotIds })
     delete next[id];
     save(next);
   }
-  return { nonce, pair, autoPair, authenticate, verifyDelegation, scope, canManageHost, revoke };
+  return { nonce, pair, autoPair, authenticate, verifyDelegation, consume, scope, canManageHost, revoke };
 }
