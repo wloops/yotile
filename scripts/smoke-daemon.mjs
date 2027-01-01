@@ -34,7 +34,7 @@ import { loadSidebarPreferences } from "../overlay/apps/web/src/yotile-bots/side
 import { collectBotSkillSnapshots } from "../overlay/apps/web/src/yotile-bots/botSkillDiscovery.ts";
 import { hasRetiredProjectChatId } from "../overlay/apps/web/src/yotile-bots/retiredProjectChat.ts";
 import { canApproveCleanup, cleanupCountdown } from "../overlay/apps/web/src/yotile-bots/diskSafetyPresentation.ts";
-import { directory as hubFixture, start as startSQLite, pair, call as callSQLite, issue, nativeThreads, nativeWorkspace } from "./fixtures/hub-v2.mjs";
+import { directory as hubFixture, start as startSQLite, pair, call as callSQLite, issue, nativeThreads, nativeWorkspace, until as waitForHubFixture } from "./fixtures/hub-v2.mjs";
 
 import {
   avatarAppearanceForSave,
@@ -1580,7 +1580,8 @@ test("PM-078: paired desktops can create and use Bots across Hub and Agent", asy
   assert.deepEqual((await scoped("GET", "/bots/device/session")).botIds, [peer]);
 
   const { id: owner } = await signHub("POST", "/bots", { name: "Owner", environmentId }, 201);
-  assert.ok((await scoped("GET", "/bots/device/session")).botIds.includes(owner));
+  await waitForHubFixture(async () => (await scoped("GET", "/bots/device/session")).botIds.includes(owner),
+    () => "Agent desktop did not see the Bot created on the Hub after synchronization");
   assert.equal((await scoped("GET", "/bots/" + owner)).privateContentAvailable, undefined);
   const { id: agentBot } = await scoped("POST", "/bots", { name: "Agent created", environmentId }, 201);
   assert.ok((await signHub("GET", "/bots/device/session")).botIds.includes(agentBot));
