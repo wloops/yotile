@@ -40,7 +40,7 @@ export function startCleanupService({ home, host, inspect, collect, closeEvidenc
       if (next?.host !== host || !Array.isArray(next.projects) || !Array.isArray(next.candidates)) throw new Error(unavailable);
       report = next;
       issue = null;
-      try { if (canExecute) issue = (await lifecycle.run(next.candidates))?.reason ?? null; }
+      try { if (canExecute) await lifecycle.run(next.candidates); }
       catch (error) {
         if (error.status !== 409) throw error;
         issue = error.message;
@@ -73,16 +73,16 @@ export function startCleanupService({ home, host, inspect, collect, closeEvidenc
     if (closed || authorizeOwner(actor) !== true) fail(403, "此操作需要本机 Owner");
     if (!canExecute && !(operation === "settings" && body.enabled === false && lifecycle)) fail(503, unavailable);
     const fields = {
-      settings: ["enabled", "projects", "batchLimit", "confirmed"], approve: ["identity", "kind", "projectId"],
+      settings: ["enabled", "confirmed"], approve: ["identity", "kind", "projectId"],
       restore: ["id"], release: ["id", "confirmed"],
     }[operation];
-    if (!fields || Object.keys(body).length !== fields.length || fields.some((key) => !Object.hasOwn(body, key)))
+    const legacy = operation === "settings" ? ["projects", "batchLimit"] : [];
+    if (!fields || Object.keys(body).some((key) => !fields.includes(key) && !legacy.includes(key)) ||
+        fields.some((key) => !Object.hasOwn(body, key)))
       fail(400, "清理请求字段无效");
     if (operation === "settings") {
       if (body.confirmed !== true) fail(400, "保存设置需要明确确认");
       if (body.enabled === true && !report) fail(503, unavailable);
-      if (body.enabled === true && !report.projects.some(({ eligible }) => eligible === true))
-        fail(400, "没有可清理的本机项目");
       lifecycle.updateSettings(body, actor);
     } else if (operation === "approve") {
       const asset = candidates(lifecycle.status().items).find((candidate) => candidate.kind === body.kind &&

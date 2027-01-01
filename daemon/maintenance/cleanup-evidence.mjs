@@ -14,7 +14,7 @@ import { canApproveCleanup, cleanupBytes, compareCleanupSize, summarizeCleanupAs
 const DAY = 86_400_000;
 const terminal = new Set(["completed", "failed", "interrupted", "cancelled", "rolled_back"]);
 const manualReasons = new Set([
-  "settlement_window", "settlement_unverified", "unmerged_head", "merge_unverified", "rebuildable_artifact",
+  "settlement_window", "settlement_unverified", "unmerged_head", "merge_unverified", "artifact_rebuild_unverified",
   "backup_review", "backup_timestamp_unverified", "upgrade_window", "newer_equivalent_recovery_unverified",
   "process_visibility_unverified",
 ]);
@@ -245,14 +245,16 @@ function checkThreads(context, asset, threads) {
     reason(asset, "thread_unsettled");
   if (!threads.length || threads.some((thread) => !thread.settled || time(thread.settledAt) > context.now))
     reason(asset, "settlement_unverified", "yellow");
-  if (threads.some(({ settled, settledAt }) => settled && context.now - time(settledAt) <= 7 * DAY))
+  if (asset.kind !== "artifact" && threads.some(({ settled, settledAt }) => settled && context.now - time(settledAt) <= 7 * DAY))
     reason(asset, "settlement_window", "yellow");
 }
 
 function gradeGit(asset, state) {
   if (state.tracked.length || state.untracked.length || state.hiddenChanges) reason(asset, "uncommitted_changes");
-  if (state.merge === "unmerged") reason(asset, "unmerged_head", "yellow");
-  if (state.merge === "possible_squash" || state.merge === "unverified") reason(asset, "merge_unverified", "yellow");
+  if (asset.kind !== "artifact") {
+    if (state.merge === "unmerged") reason(asset, "unmerged_head", "yellow");
+    if (state.merge === "possible_squash" || state.merge === "unverified") reason(asset, "merge_unverified", "yellow");
+  }
   if (state.locked || state.operation) reason(asset, "git_locked_or_busy");
   if (state.submodules.length) reason(asset, "contains_submodules", "yellow");
 }
@@ -365,10 +367,18 @@ function rebuildEvidence(file, original, repo, state, ignored) {
   const manifestFile = entry(manifest)?.isFile() && JSON.parse(fs.readFileSync(canonical(manifest), "utf8"));
   const manifestOk = manifestFile && unchanged(manifest);
   const lock = ["pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb"]
-    .map((lock) => path.join(repo, lock)).find((lock) => entry(lock)?.isFile() && unchanged(lock));
+    .map((lock) => path.join(repo, lock)).find((file) => {
+      const stat = entry(file);
+      if (!stat?.isFile() || stat.size === 0n || !unchanged(file)) return false;
+      if (!file.endsWith(".json")) return true;
+      try {
+        const data = JSON.parse(fs.readFileSync(canonical(file), "utf8"));
+        return Number.isSafeInteger(data?.lockfileVersion) && data.lockfileVersion > 0;
+      } catch { return false; }
+    });
   const covered = (item) => isInside(path.join(repo, item), original);
   const referenced = state.index.some(({ file: name }) => covered(name));
-  const build = ["dist", ".next", ".vite", ".turbo"].includes(name) && typeof manifestFile?.scripts?.build === "string" && manifestFile.scripts.build.trim();
+  const build = name === "dist" && typeof manifestFile?.scripts?.build === "string" && manifestFile.scripts.build.trim();
   const lockedInstall = name === "node_modules" && Boolean(lock) && (parent === repo ||
     (path.basename(lock) === "pnpm-lock.yaml" && unchanged(path.join(repo, "pnpm-workspace.yaml"))));
   return { manifest: manifestOk ? path.relative(file, manifest) : null, lock: lock ? path.relative(file, lock) : null,
@@ -401,10 +411,10 @@ async function inspectWorktree(context, file, original, artifactActual = null) {
     const inventoryResult = moved ? inventory(artifactActual) : data;
     const insideAsset = (item) => isInside(item, artifactActual);
     if (inventoryResult.repositories.some(insideAsset) || inventoryResult.protectedPaths.some(insideAsset)) reason(asset, "protected_content");
-    if (content.unsafe) reason(asset, "artifact_unsafe_content", "yellow");
+    if (content.unsafe) reason(asset, "artifact_unsafe_content");
     if (rebuild.trackedContent) reason(asset, "artifact_contains_tracked_content");
     if (!rebuild.rebuildable || !rebuild.ignored) reason(asset, "artifact_rebuild_unverified", "yellow");
-    reason(asset, "rebuildable_artifact", "yellow");
+    if (asset.grade === "green") reason(asset, "rebuildable_artifact", "green");
     asset.bytes = content.bytes;
     asset.evidence.artifact = { ...rebuild, repository: path.relative(file, repo) || ".", head: child.head };
     return finish(context, asset, original, { ...proof, artifact: asset.evidence.artifact, fingerprint: content.fingerprint }, state.head);
@@ -537,9 +547,9 @@ export function createCleanupInspector(options = {}, { readProcesses = processRe
       }
       const { t3File, projection } = context;
       const projectionCheck = { t3File, projection };
-      const isCurrent = () => sqliteRevision(t3File) === projection.revision;
+      const isCurrent = () => matchingProjectionRevision(projectionCheck) !== null;
       if (!asset?.identity || asset.projectId !== projectId || (kind !== "backup" && !context.projects.some((project) => project.projectId === projectId && project.eligible))) return blocked;
-      const revision = includeProjection ? matchingProjectionRevision(projectionCheck) : isCurrent() ? projection.revision : null;
+      const revision = matchingProjectionRevision(projectionCheck);
       if (revision === null) return blocked;
       const { dev, ino, head, digest: summary } = asset.identity;
       return { ...blocked, dev, ino, head, summary, level: asset.grade, safe: canApproveCleanup(asset),

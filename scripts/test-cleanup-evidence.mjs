@@ -127,19 +127,88 @@ test("PM-091 Git config cannot conceal untracked files or executable changes", a
   assert.ok(item.evidence.git.tracked.some(({ file }) => file === "package-lock.json"));
 });
 
-test("ignored output with rebuild evidence requires explicit review", async (t) => {
+test("verified build artifacts auto-quarantine even with recent settlement or an unmerged source commit", async (t) => {
   const f = cleanupEvidenceFixture(t);
-  const tree = f.tree("hand-written");
-  for (const name of ["node_modules", "dist"]) {
-    const directory = mkdir(path.join(tree, name));
-    fs.writeFileSync(path.join(directory, "generated.js"), "fixture");
+  const owner = "fixture-owner";
+  const retained = { red: [], yellow: [] }, automated = [];
+  const output = (tree, name = "dist") => {
+    const file = mkdir(path.join(tree, name));
+    fs.writeFileSync(path.join(file, "generated.js"), "fixture");
+    return file;
+  };
+  for (let i = 0; i < 3; i++) {
+    const tree = f.tree("recent-output-" + i, { settledAt: "2026-12-30T12:00:00Z" });
+    fs.writeFileSync(path.join(tree, "SOURCE.md"), "keep source");
+    git(tree, "add", "SOURCE.md");
+    git(tree, "commit", "-m", "unmerged source");
+    automated.push(output(tree), output(tree, "node_modules"));
   }
-  const data = await f.scan();
-  for (const name of ["node_modules", "dist"]) {
-    const item = record(data, path.join(tree, name), "artifact");
-    assert.equal(item.grade, "yellow");
-    assert.equal(item.approvable, true);
+  const unverified = f.tree("unverified-output");
+  fs.writeFileSync(path.join(unverified, "package.json"), '{"name":"fixture"}');
+  git(unverified, "commit", "-am", "remove build declaration");
+  retained.yellow.push([output(unverified), "artifact_rebuild_unverified"]);
+  fs.writeFileSync(path.join(unverified, "package-lock.json"), "");
+  git(unverified, "commit", "-am", "empty lockfile");
+  retained.yellow.push([output(unverified, "node_modules"), "artifact_rebuild_unverified"]);
+  const tracked = f.tree("tracked-output");
+  const trackedOutput = output(tracked);
+  git(tracked, "add", "-f", "dist/generated.js");
+  git(tracked, "commit", "-m", "track output");
+  retained.red.push([trackedOutput, "artifact_contains_tracked_content"]);
+  const unsafe = output(f.tree("unsafe-output", { settledAt: "2026-12-30T12:00:00Z" }));
+  fs.chmodSync(path.join(unsafe, "generated.js"), 0o666);
+  retained.red.push([unsafe, "artifact_unsafe_content"]);
+  const protectedOutput = output(f.tree("protected-output"));
+  fs.writeFileSync(path.join(protectedOutput, "yotile.db"), "retained state");
+  retained.red.push([protectedOutput, "protected_content"]);
+  const busy = f.tree("busy-output");
+  retained.red.push([output(busy), "asset_busy"]);
+  const running = f.tree("running-output");
+  f.db.prepare("UPDATE orchestration_v2_projection_runs SET status='running' WHERE thread_id='running-output'").run();
+  retained.red.push([output(running), "thread_has_active_run"]);
+  const open = f.tree("reopened-output", { settledOverride: "active" });
+  retained.red.push([output(open), "thread_unsettled"]);
+  const locked = f.tree("locked-output");
+  fs.writeFileSync(path.resolve(locked, git(locked, "rev-parse", "--git-path", "index.lock")), "fixture lock");
+  retained.red.push([output(locked), "git_locked_or_busy"]);
+  const observed = { readProcesses: async () => ({ verified: true, paths: [busy], commands: [] }) };
+  const collect = () => collectCleanupEvidence(f.options, observed);
+  const inspect = createCleanupInspector(f.options, observed);
+  const report = await collect();
+  for (const file of automated) {
+    const artifact = record(report, file, "artifact");
+    assert.equal(artifact.grade, "green", JSON.stringify(artifact.reasons));
+    assert.ok(artifact.reasons.some(({ code, grade }) => code === "rebuildable_artifact" && grade === "green"));
+    assert.equal(record(report, path.dirname(file)).grade, "yellow");
+    assert.ok(reason(record(report, path.dirname(file)), "unmerged_head"));
+    assert.ok(reason(record(report, path.dirname(file)), "settlement_window"));
   }
+  for (const [grade, assets] of Object.entries(retained)) {
+    for (const [file, code] of assets) {
+      const artifact = record(report, file, "artifact");
+      assert.equal(artifact.grade, grade, JSON.stringify(artifact.reasons));
+      assert.ok(reason(artifact, code), file);
+      assert.equal(artifact.approvable, grade === "yellow");
+    }
+  }
+  const lifecycle = createAssetLifecycle({ home: f.home, host, inspect,
+    authorizeOwner: (id) => id === owner, eligibleProject: (id) => id === projectId });
+  t.after(() => lifecycle.close());
+  await lifecycle.run(report.candidates);
+  assert.deepEqual(lifecycle.status().items, []);
+  lifecycle.updateSettings({ enabled: true }, owner);
+  await lifecycle.run(report.candidates);
+  const items = lifecycle.status().items;
+  assert.deepEqual(items.map(({ asset }) => asset.path).sort(), automated.sort());
+  assert.ok(items.every(({ state }) => state === "quarantined"));
+  assert.ok(automated.every((file) => !fs.existsSync(file) && fs.existsSync(path.join(path.dirname(file), "SOURCE.md"))));
+  assert.ok(Object.values(retained).flat().every(([file]) => fs.existsSync(file)));
+  const [restored, released] = items;
+  await lifecycle.restore(restored.id, owner);
+  assert.ok(fs.existsSync(restored.asset.path));
+  await assert.rejects(lifecycle.release(released.id, owner, false), { status: 400 });
+  await lifecycle.release(released.id, owner, true);
+  assert.equal(lifecycle.status().items.find(({ id }) => id === released.id).state, "purged");
 });
 
 test("PM-091 cleanup rechecks thread ownership when the WAL changes during inspection", async (t) => {
@@ -171,7 +240,7 @@ test("cleanup uses the live inspector when available and retains report-only fal
   assert.equal(service.status(true).candidates[0].path, tree);
   assert.deepEqual(service.status(false).candidates, []);
   assert.deepEqual(service.status(false).projects, []);
-  const settings = { enabled: true, projects: [projectId], batchLimit: 1, confirmed: true };
+  const settings = { enabled: true, confirmed: true };
   await assert.rejects(service.action("settings", settings, "fixture-owner"), { status: 503 });
   assert.deepEqual(await service.action("settings", { ...settings, enabled: false }, "fixture-owner"), { ok: true });
   assert.ok(fs.existsSync(tree));
@@ -298,7 +367,7 @@ test("cleanup supports multiple registered projects regardless of their names or
   await delay(0);
   const settings = { projects: [projectId, "other"], enabled: true, batchLimit: 5, confirmed: true };
   await service.action("settings", settings, "fixture-owner");
-  assert.deepEqual(service.status(true).settings.projects, settings.projects);
+  assert.deepEqual(service.status(true).settings, { enabled: true });
   git(repo, "remote", "remove", "origin");
   const local = await f.scan();
   assert.equal(record(local, other).approvable, true);
@@ -325,9 +394,7 @@ test("cleanup service moves, reports, restores and expires assets using real Git
   let service = open();
   t.after(() => service.close());
   const status = () => service.status(configuredOwner === owner);
-  const settings = (enabled, projects = [projectId]) => service.action("settings", {
-    enabled, projects, batchLimit: 5, confirmed: true,
-  }, owner);
+  const settings = (enabled) => service.action("settings", { enabled, confirmed: true }, owner);
   const waitFor = async (check) => {
     const deadline = performance.now() + 10_000;
     do {
@@ -347,7 +414,6 @@ test("cleanup service moves, reports, restores and expires assets using real Git
   assert.equal(status().settings.enabled, false);
   assert.deepEqual(status().items, []);
   assert.ok([restore, release, reopened, ...retained].every((file) => fs.existsSync(file)));
-  await assert.rejects(settings(true, ["outside-scope"]), { status: 400 });
   const approve = ({ identity, kind, projectId }) => service.action("approve", { identity, kind, projectId }, owner);
   const evidence = await f.scan();
   for (const [file, kind] of [[red], [untracked], [provider], [backup, "backup"]]) {
@@ -383,8 +449,6 @@ test("cleanup service moves, reports, restores and expires assets using real Git
   f.db.prepare("UPDATE projection_projects SET archived_at = ? WHERE project_id = ?").run(settled, projectId);
   t.mock.timers.tick(scanInterval);
   await waitFor(() => status().projects[0]?.eligible === false);
-  await assert.rejects(settings(true, []), { status: 400 });
-  await assert.rejects(settings(true), { status: 400 });
   await assert.rejects(service.action("restore", { id: releasable.id }, owner), { status: 409 });
   await assert.rejects(service.action("release", { id: releasable.id, confirmed: true }, owner), { status: 409 });
   assert.ok(fs.existsSync(quarantinePath(releasable)));
@@ -418,7 +482,7 @@ test("PM-087 cleanup distinguishes ignored artifacts, dirty trees and reversed G
   const { provider, backup } = reversedGitReferences(f);
   const data = await f.scan();
   assert.deepEqual(data.issues, []);
-  assert.equal(record(data, dependencies, "artifact")?.grade, "yellow");
+  assert.equal(record(data, dependencies, "artifact")?.grade, "green");
   assert.ok(reason(record(data, dependencies, "artifact"), "rebuildable_artifact"));
   assert.ok(reason(record(data, generated), "nested_uncommitted_or_unmerged"));
   assert.ok(reason(record(data, nestedArtifacts, "artifact"), "nested_uncommitted_or_unmerged"));
@@ -610,9 +674,26 @@ test("PM-094 diagnostic scan tolerates unrelated WAL writes but rejects a change
     f.db.exec("INSERT INTO unrelated VALUES ('another write')");
     return processes.readProcesses();
   } });
-  assert.equal((await inspect({ path: tree, host, projectId, kind: "worktree" })).safe, false);
+  const input = { path: tree, host, projectId, kind: "worktree" };
+  const evidence = await inspect(input);
+  assert.equal(evidence.level, "green");
+  assert.equal(evidence.safe, true);
+  assert.equal(evidence.summary, asset.identity.digest);
+  f.db.exec("INSERT INTO unrelated VALUES ('write after inspection')");
+  assert.equal(evidence.isCurrent(), true);
+  f.db.prepare("UPDATE projection_projects SET archived_at = ? WHERE project_id = ?").run(settled, projectId);
+  assert.equal(evidence.isCurrent(), false);
+  f.db.exec("UPDATE projection_projects SET archived_at = NULL");
 
-  const changed = await collect(() => f.thread("newly-opened", tree, { settledAt: null, settledOverride: "active" }));
+  const reopen = () => f.thread("newly-opened", tree, { settledAt: null, settledOverride: "active" });
+  const inspectChanged = createCleanupInspector(f.options, { readProcesses: async () => {
+    reopen();
+    return processes.readProcesses();
+  } });
+  assert.equal((await inspectChanged(input)).safe, false);
+  f.db.exec("DELETE FROM orchestration_v2_projection_threads WHERE thread_id='newly-opened';" +
+    "DELETE FROM orchestration_v2_projection_runs WHERE thread_id='newly-opened'");
+  const changed = await collect(reopen);
   assert.equal(record(changed, tree).grade, "red");
   assert.ok(reason(record(changed, tree), "local_projection_unavailable"));
   assert.deepEqual(changed.candidates, []);
@@ -702,7 +783,7 @@ test("incomplete process visibility allows Owner approval and excludes both idle
     authorizeOwner: () => true, eligibleProject: (id) => id === projectId });
   t.after(() => lifecycle.close());
   const owner = "fixture-owner";
-  lifecycle.updateSettings({ enabled: true, projects: [projectId], batchLimit: 5 }, owner);
+  lifecycle.updateSettings({ enabled: true }, owner);
   await lifecycle.run(report.assets);
   assert.deepEqual(lifecycle.status().items, []);
   assert.ok(fs.existsSync(idle) && fs.existsSync(busy));
@@ -766,8 +847,8 @@ test("manual cleanup supports rebuildable artifacts and unreferenced upgrade and
   assert.equal(service.status(true).available, true);
   for (const file of [output, upgrade, migration]) {
     const asset = service.status(true).candidates.find((item) => item.path === file);
-    assert.equal(asset?.grade, "yellow", file);
-    assert.equal(asset.approvable, true);
+    assert.equal(asset?.grade, file === output ? "green" : "yellow", file);
+    assert.equal(asset.approvable, file !== output);
     const { identity, kind, projectId } = asset;
     await service.action("approve", { identity, kind, projectId }, owner);
     const { id, state } = service.status(true).items.find((row) => row.asset.path === file);
