@@ -1556,17 +1556,20 @@ for (const sourceBound of [false, true]) test("PM-086: focus relay cannot claim 
   assert.deepEqual((await local("GET", focus + "?environmentId=owner")).focuses, [legitimate]);
 });
 
-test("PM-078: Agent turns authorize before reporting T3 state and adopt a verified thread-only binding", async (t) => {
+test("PM-078: paired desktops can create and use Bots across Hub and Agent", async (t) => {
   const fixture = hubFixture(t);
   const environmentId = "agent";
   const target = { environmentId, threadId: "owner-thread" };
   const peerTarget = { environmentId, threadId: "peer-thread" };
   const hub = await startSQLite(fixture, "hub", "hub");
   const device = issue(hub.filename, "Legacy Agent");
-  const signHub = await pair(hub.url);
+  const hubCode = sha256(randomUUID());
+  await fs.writeFile(path.join(hub.home, "local.json.pair"), JSON.stringify({ hash: sha256(hubCode), expires: Date.now() + 60_000 }), { mode: 0o600 });
+  const signHub = await pair(hub.url, hubCode);
   const { id: peer } = await signHub("POST", "/bots", { name: "Peer", environmentId }, 201);
   const native = nativeThreads(fixture, "agent", environmentId, [
     { ...target, projectId: "owner-project" }, { ...peerTarget, projectId: "peer-project" },
+    { threadId: "agent-created-thread", projectId: "agent-created-project" },
   ]);
   const agentHome = path.join(fixture.root, "agent");
   const agentEnv = { ...native, YOTILE_BOTS_HUB_URL: hub.url, YOTILE_BOTS_HUB_TOKEN: device.token };
@@ -1577,6 +1580,17 @@ test("PM-078: Agent turns authorize before reporting T3 state and adopt a verifi
   assert.deepEqual((await scoped("GET", "/bots/device/session")).botIds, [peer]);
 
   const { id: owner } = await signHub("POST", "/bots", { name: "Owner", environmentId }, 201);
+  assert.ok((await scoped("GET", "/bots/device/session")).botIds.includes(owner));
+  assert.equal((await scoped("GET", "/bots/" + owner)).privateContentAvailable, undefined);
+  const { id: agentBot } = await scoped("POST", "/bots", { name: "Agent created", environmentId }, 201);
+  assert.ok((await signHub("GET", "/bots/device/session")).botIds.includes(agentBot));
+  assert.ok((await signHub("GET", "/bots/" + agentBot + "/memory/overview")).memoryRevision);
+  nativeWorkspace(initial, "agent-created-project", agentBot);
+  const agentRoute = "/bots/" + agentBot;
+  const agentThread = { environmentId, threadId: "agent-created-thread", projectId: "agent-created-project" };
+  await scoped("PATCH", agentRoute, { ...agentThread, revision: (await scoped("GET", agentRoute)).revision });
+  const crossHostTurn = await signHub("POST", agentRoute + "/turn", { ...agentThread, remote: true, contextVersion: 1 });
+  assert.ok(crossHostTurn.context.deliveryId);
   const token = randomUUID(), peerToken = randomUUID();
   await fs.writeFile(path.join(hub.home, "local.json.identities"), JSON.stringify({ [owner]: sha256(token), [peer]: sha256(peerToken) }), { mode: 0o600 });
   const bot = "/bots/" + owner;
@@ -1586,7 +1600,6 @@ test("PM-078: Agent turns authorize before reporting T3 state and adopt a verifi
   nativeWorkspace(initial, "peer-project", peer);
   const missing = { ...target, threadId: "missing" };
   for (const thread of [missing, peerTarget, target]) {
-    assert.deepEqual(await scoped("POST", route, input(thread), 403), { error: "设备未获此 Bot 授权" });
     const invalid = await callSQLite(initial.url, "POST", route, input(thread), { Authorization: "Bearer " + randomUUID() });
     assert.equal(invalid.status, 401);
     assert.deepEqual(invalid.body, { error: "需要有效的本机项目凭据" });
@@ -1614,9 +1627,11 @@ test("PM-078: Agent turns authorize before reporting T3 state and adopt a verifi
   assert.equal((await hubHost())?.bots?.[owner], undefined);
   assert.match((await authorized("POST", "/bots/" + peer + "/turn", input(), 409)).error, /家目录不一致/);
   assert.equal((await hubHost())?.bots?.[peer], undefined);
-  assert.ok((await authorized("POST", route, { threadId: target.threadId, contextVersion: 1 })).context.deliveryId);
+  assert.ok((await scoped("POST", route, { threadId: target.threadId, contextVersion: 1 }, 200, agent.url)).context.deliveryId);
   assert.deepEqual((await hubHost()).bots[owner], { ...target, projectId: null });
   assert.ok((await authorized("POST", route, input())).context.deliveryId);
+  await scoped("DELETE", "/bots/device/session", undefined, 200, agent.url);
+  await scoped("GET", "/bots/device/session", undefined, 401, agent.url);
 });
 
 test("PM-073: SQLite daemon sees owner CLI rules in warmed HTTP and turn caches without a restart", async (t) => {
@@ -3157,7 +3172,7 @@ test("PM-050: device pairing survives daemon restart and chat memory respects sc
   const forged = await proof("POST", "", { name: "Fixture", environmentId: "local" });
   assert.equal((await daemon.call("POST", "", { name: "Changed", environmentId: "local" }, forged)).status, 401);
   const stranger = await (await daemon.call("POST", "", { name: "Outside", environmentId: "local" })).json();
-  await run("GET", "/" + stranger.id, undefined, 403);
+  assert.equal((await run("GET", "/" + stranger.id)).id, stranger.id);
   const created = await run("POST", "", { name: "New fixture", environmentId: "local", issueCredential: true }, 201);
   assert.equal(created.creationCredential, undefined);
   await bindFixtureWorkspace(root, "local", owner, "native", "main");
@@ -3253,7 +3268,7 @@ test("PM-050: device pairing survives daemon restart and chat memory respects sc
   daemon.child.kill("SIGTERM");
   await daemon.exit;
   daemon = await startDaemon(t, root, { env });
-  assert.deepEqual((await run("GET", "/device/session")).botIds, [owner, created.id]);
+  assert.deepEqual(new Set((await run("GET", "/device/session")).botIds), new Set([owner, created.id, stranger.id]));
   daemon.child.kill("SIGTERM");
   await daemon.exit;
   daemon = await startDaemon(t, root, { env: { ...env, YOTILE_BOTS_PROJECT_WRITES: "0" } });

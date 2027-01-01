@@ -59,11 +59,11 @@ export function createDeviceIdentity({ load, save, consumePairing, listBotIds })
     const entry = { key: canonicalPublicKey(key) };
     validate(proof, method, url, raw, audience, (requested) => requested === id ? entry : null);
   }
-  function scope(id) {
+  function scope(id, { interactive = false } = {}) {
     const entry = load()[id];
     if (!entry) fail(401, "设备已撤销");
     const live = listBotIds();
-    if (entry.allBots) return live;
+    if (interactive || entry.allBots) return live;
     const liveSet = new Set(live);
     return entry.botIds.filter((botId) => liveSet.has(botId));
   }

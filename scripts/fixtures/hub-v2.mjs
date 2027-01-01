@@ -78,12 +78,12 @@ async function pair(url, code) {
   const keys = await webcrypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
   const key = Buffer.from(await webcrypto.subtle.exportKey("spki", keys.publicKey)).toString("base64");
   const { id } = success(await call(url, "POST", code ? "/bots/device/pair" : "/bots/device/auto-pair", { key, ...(code && { code }) }), 201);
-  return async (method, pathname, body, status = 200) => {
-    const { nonce } = success(await call(url, "GET", "/bots/device/challenge"));
+  return async (method, pathname, body, status = 200, endpoint = url) => {
+    const { nonce } = success(await call(endpoint, "GET", "/bots/device/challenge"));
     const raw = body === undefined ? "" : JSON.stringify(body);
     const bytes = Buffer.from(JSON.stringify(["yotile-device-v1", id, nonce, method, pathname, hash(raw)]));
     const signature = Buffer.from(await webcrypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, keys.privateKey, bytes));
-    return success(await call(url, method, pathname, body, { Authorization: "YotileDevice " + id + " " + nonce + " " + signature.toString("base64") }), status);
+    return success(await call(endpoint, method, pathname, body, { Authorization: "YotileDevice " + id + " " + nonce + " " + signature.toString("base64") }), status);
   };
 }
 

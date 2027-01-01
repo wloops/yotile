@@ -578,9 +578,9 @@ const deviceIdentity = createDeviceIdentity({
     fs.unlinkSync(file);
   },
 });
-function actorFor(req, botId, roomId) {
+function actorFor(req, botId, roomId, options) {
   if (!req[deviceRequest]) return authenticateProject(req.headers.authorization);
-  const ids = deviceIdentity.scope(req[deviceRequest]);
+  const ids = deviceIdentity.scope(req[deviceRequest], options);
   const actor = botId ?? ids.find((id) => !roomId || roomStore.hasMember(roomId, id));
   if (!actor || !ids.includes(actor)) fail(403, "设备未获此 Bot 授权");
   return actor;
@@ -894,7 +894,7 @@ function verifyAgentThreadFocus({ botId, environmentId, threadId }) {
 }
 
 async function threadFocusRequest(req, url, json, botId) {
-  if (!turnIdentity(req, botId)) fail(401, "请先配对本机客户端或连接 Bot 凭据");
+  if (!turnIdentity(req, botId, { interactive: true })) fail(401, "请先配对本机客户端或连接 Bot 凭据");
   const dir = directory(botId);
   if (storage.replica) throw runtimeModule.replicaOffline();
   assertCurrentProjectAuthorization(projectSyncStatus());
@@ -1563,9 +1563,9 @@ storage.setProjection((id) => contextV1.stableCore({ bot: load(directory(id)) })
   return result;
 });
 
-function turnIdentity(req, botId) {
+function turnIdentity(req, botId, options) {
   if (req.headers.authorization === undefined) return false;
-  if (actorFor(req, botId) !== botId) fail(403, "凭据与 Bot 身份不匹配");
+  if (actorFor(req, botId, undefined, options) !== botId) fail(403, "凭据与 Bot 身份不匹配");
   return true;
 }
 
@@ -1927,7 +1927,7 @@ async function handleRequest(req, res) {
     }
     if (req.url === "/bots/device/session") {
       if (!req[deviceRequest]) fail(401, "请先配对本机客户端");
-      if (req.method === "GET") return json(200, { botIds: deviceIdentity.scope(req[deviceRequest]) });
+      if (req.method === "GET") return json(200, { botIds: deviceIdentity.scope(req[deviceRequest], { interactive: true }) });
       if (req.method === "DELETE") {
         deviceIdentity.revoke(req[deviceRequest]);
         for (const [key, intent] of memoryIntents) if (intent.deviceId === req[deviceRequest]) memoryIntents.delete(key);
@@ -2131,7 +2131,8 @@ async function handleRequest(req, res) {
     const writesHostSleep = req.method === "PUT" && /^\/bots\/[a-f0-9-]{36}\/memory\/sleep\/config$/.test(url.pathname);
     if (writesHostSleep) assertHostManager(req);
     if (!writesHostSleep && botResource && restricted && (botResource[2] || req.method !== "GET")) {
-      if (actorFor(req, botResource[1]) !== botResource[1]) fail(403, "凭据与 Bot 身份不匹配");
+      const interactive = req.method === "GET" || (req.method === "PATCH" && !botResource[2]);
+      if (actorFor(req, botResource[1], undefined, { interactive }) !== botResource[1]) fail(403, "凭据与 Bot 身份不匹配");
       if ((req.method === "DELETE" || (botResource[2] && req.method !== "GET")) && !projectWrites)
         fail(403, "未开启受控写入");
     }
@@ -2646,7 +2647,7 @@ async function handleRequest(req, res) {
     const turn = /^\/bots\/([a-f0-9-]+)\/turn$/.exec(url.pathname);
     if (turn && req.method === "POST") {
       const botId = turn[1];
-      const authenticated = turnIdentity(req, botId);
+      const authenticated = turnIdentity(req, botId, { interactive: true });
       const data = await payload(req);
       const channel = data.channel ?? "private";
       if (channel === "schedule") fail(403, scheduleDeferred);
@@ -2687,7 +2688,7 @@ async function handleRequest(req, res) {
     const dir = directory(match[1]);
     if (req.method === "GET") {
       const bot = load(dir);
-      if (restricted && !turnIdentity(req, match[1])) {
+      if (restricted && !turnIdentity(req, match[1], { interactive: true })) {
         const { dir, threadId, projects, instructions, memory, memoryHash, latestLearned, latestSleepNotice, ...summary } = bot;
         return json(200, { ...summary, privateContentAvailable: false, dir: "", threadId: null, projects: [], instructions: "", memory: "", workingState: "" });
       }
@@ -2851,7 +2852,6 @@ async function sqliteHttp(req, res) {
       }
       const botRoute = /^\/bots\/([a-f0-9-]{36})(?:\/|$)/.exec(url.pathname);
       const turn = req.method === "POST" && botRoute && url.pathname === "/bots/" + botRoute[1] + "/turn";
-      if (turn && pairedId && !deviceIdentity.scope(pairedId).includes(botRoute[1])) fail(403, "设备未获此 Bot 授权");
       if (turn && authorization && !pairedId && !/^Bearer [A-Za-z0-9._~-]{32,256}$/.test(authorization))
         fail(401, "需要有效的本机项目凭据");
       const relayBody = raw.length && req.headers["content-type"]?.split(";")[0] === "application/json" ? parseRelayBody(raw) : null;
@@ -2859,7 +2859,6 @@ async function sqliteHttp(req, res) {
       let threadFocusTarget;
       if (focusRoute && req.method === "PUT") {
         if (!authorization) fail(401, "请先配对本机客户端或连接 Bot 凭据");
-        if (pairedId && !deviceIdentity.scope(pairedId).includes(focusRoute[1])) fail(403, "设备未获此 Bot 授权");
         const input = threadFocusInput(await payload(copy, 4096));
         if (!nativeEnvironmentId) fail(503, "本机 T3 环境不可用");
         if (input.environmentId === nativeEnvironmentId) {
