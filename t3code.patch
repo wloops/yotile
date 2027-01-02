@@ -798,6 +798,59 @@ index cc417922ae6c93ac7a36f31094b0a2e91450b634..50102aef9151a5c5380a8008e2ca6abf
        <StorageCleanupSections />
  
        <SettingsSection id="diagnostics-section" title={gt`Diagnostics`}>
+diff --git a/apps/web/src/components/sidebar/SidebarChrome.tsx b/apps/web/src/components/sidebar/SidebarChrome.tsx
+index 8999090de9354118e5c4dac4ed22401ae9bfbf7c..519496a98e5ee546fc0ecf252762de4fc804e4e7 100644
+--- a/apps/web/src/components/sidebar/SidebarChrome.tsx
++++ b/apps/web/src/components/sidebar/SidebarChrome.tsx
+@@ -25,7 +25,7 @@ import { primaryServerKeybindingsAtom } from "../../state/server";
+ import { useWrappedUnopened } from "../../state/wrappedNotice";
+ import { cn } from "../../lib/utils";
+ import { useIssuesSupported, usePullRequestsSupported } from "../../state/environments";
+-import { T3Wordmark } from "../T3Wordmark";
++import { useYotileText } from "~/yotile-bots/i18n";
+ import {
+   resolveEnvironmentIdentificationPillLabel,
+   resolveSidebarStageBackdropVariant,
+@@ -180,11 +180,11 @@ function HistoryNavigationButton({
+ }
+ 
+ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
+-  const gt = useGT();
++  const { text } = useYotileText();
+   const router = useRouter();
+   return (
+     <Link
+-      aria-label={gt`T3 Code home`}
++      aria-label={text("Yotile home", "Yotile 首页")}
+       className={cn(
+         "relative z-10 ml-[var(--workspace-titlebar-content-left)] hidden h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset md:flex",
+         onBackdrop ? "text-white" : "text-foreground",
+@@ -204,17 +204,14 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
+ 
+ function SidebarBrandMark({ onBackdrop }: { onBackdrop: boolean }) {
+   return (
+-    <span className="inline-flex min-w-0 items-baseline gap-1 text-sm font-medium tracking-tight">
+-      <T3Wordmark aria-label="T3" className="h-[1cap] w-auto shrink-0" />
+-      <span
+-        className={cn(
+-          "truncate [text-box:trim-both_cap_alphabetic] supports-[text-box:trim-both_cap_alphabetic]:py-1",
+-          onBackdrop ? "text-white/70" : "text-muted-foreground",
+-        )}
+-      >
+-        {/* oxlint-disable-next-line t3code/no-untranslated-copy -- product wordmark */}
+-        {"Code"}
+-      </span>
++    <span
++      className={cn(
++        "truncate text-sm font-medium tracking-tight",
++        onBackdrop ? "text-white" : "text-foreground",
++      )}
++    >
++      {/* oxlint-disable-next-line t3code/no-untranslated-copy -- product wordmark */}
++      {"Yotile"}
+     </span>
+   );
+ }
 diff --git a/apps/web/src/homeDraft.ts b/apps/web/src/homeDraft.ts
 index 1d4c5ddd7be70ac922645dba4df0ff3d4ad68817..c81265758a00a58c4311adc67139d94847c4eae8 100644
 --- a/apps/web/src/homeDraft.ts
