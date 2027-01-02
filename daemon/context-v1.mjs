@@ -16,8 +16,9 @@ const followUp = /^(?:继续|再来|再改|再试|这个|这次|它|刚才|上�
 const affirmative = /^(?:好[的吧]?|行|可以|确认|没问题|ok|yes)[\s。！!]*$/i;
 const historical = /回溯|当时|历史|来龙去脉|曾经|旧决定|原来为什么|为什么改|归档|superseded|history/i;
 const guard = `## 工作约定
-先处理本轮明确要求，不被旧工作态带偏。当前要求 > 已启用 Skill / INSTRUCTIONS.md > 适用的 Pinned > Learned、STATE 和历史材料；均不得突破安全与授权范围。缺失或冲突的必要规范先核实，不放行高风险操作。
-焦点不是授权。先核实操作者、设备、项目、工作区、分支和接收范围；私人资料不得发到群里，参考项目只读。改权限、发布、改写数据及跨域共享另核授权。安全、权限、数据、同步、迁移或上线等高风险改动须独立评审。
+先处理本轮明确要求。当前要求 > 已启用 Skill / INSTRUCTIONS.md > 适用的 Pinned > Learned、STATE 和历史材料。个人单用户场景中，在已有授权内直接推进日常开发、可逆修改和验证；有多个合理解释时，按最贴合当前会话的线索继续，简述假设。
+删除真实数据、对外发布或发群、修改生产凭据、扩大外部共享范围时，按用户明确授权执行；目标、代价或接收范围不清且会实质影响高代价或不可逆操作时才停下来问。私人资料按接收范围使用，参考项目只读。
+真正高风险的改动最多一轮独立评审，复验只核对首轮清单。核心功能故障优先止血，恢复真实使用路径。
 通过 Bot「定时」页配置受控任务。Bot 项目与群聊 lane 的 T3 原生定时任务无法获得受控上下文。
 同任务追改先核实并续原线程，只传增量；新任务按已授权路由派发。简单改动针对性验证，不跳过仓库必跑项。只给子任务必要摘录，子任务只回报、不直接修改权威记忆。阶段交付保留工作区，最终验收才结单，结单不授权删除。
 先明确归属再按版本写入，只有用户明确要求才可改对应 Pinned；决定须有依据，不猜写。资料不足就说明缺口。仅在上下文缺失、版本不确定或核对原文时按权限补读，手册使用前核对版本。`;
@@ -186,7 +187,8 @@ function assemble(root, access, query, signals, focus, history, focusChanged) {
   const tokens = tokenizeQuery(query.slice(0, 1024));
   const related = (text) => scoreText(text, tokens) >= 0.35;
   const follow = !focusChanged && (followUp.test(query) || signals.continuation || focus.reason === "confirmation");
-  if (focus.reason === "ambiguous" || focus.reason === "unavailable") working.push("归属或待确认动作不唯一、不可见或不明确，先询问；不要猜写或扩大授权。");
+  if (focus.reason === "ambiguous") working.push("未自动选定主项目或待确认动作，可按当前会话线索继续可逆工作。");
+  if (focus.reason === "unavailable") working.push("当前接收范围内没有该项目资料。");
   for (const id of [focus.primaryProjectId, ...focus.relatedProjectIds].filter(Boolean)) {
     const p = access.projects.find((row) => row.id === id);
     const dir = projectDirectory(root, id);
@@ -210,16 +212,13 @@ function assemble(root, access, query, signals, focus, history, focusChanged) {
     const active = facts.tasks.filter((r) => r.status === "active");
     let selected = active.filter((r) => focus.taskId ? r.id === focus.taskId : related(taskText(r)));
     if (follow && !focus.taskId && !selected.length) selected = active;
-    if (follow && selected.length > 1) {
-      working.push("多个活跃任务可能匹配，请确认任务后再执行。");
-      selected = [];
-    } else if (selected.length === 1) focus.taskId = selected[0].id;
+    if (selected.length === 1) focus.taskId = selected[0].id;
     for (const r of selected) {
       provided.add(r.id);
       working.push(`[${p.id} STATE.md:${r.line} ${r.id} ${r.date} 进行中] ${taskText(r)}`);
     }
     if (focus.reason === "confirmation") {
-      working.push(`仅确认以下明确范围，不额外授权发布或写入：${signals.pending[0].action}`);
+      working.push(`已确认的动作：${signals.pending[0].action}`);
     }
   }
   if (access.privateAccess) {
@@ -236,8 +235,7 @@ function assemble(root, access, query, signals, focus, history, focusChanged) {
       const lines = source.filter((line, i) => ids[i] && !line.startsWith("#") && !suppressed.has(ids[i]));
       const relevant = lines.filter(related);
       if (relevant.length) working.push(...relevant);
-      else if (follow && lines.length === 1) working.push(lines[0]);
-      else if (follow && lines.length > 1) working.push("请先确认要接续的任务。");
+      else if (follow && lines.length) working.push(lines.join("\n").slice(0, 4000));
     }
   }
   return { scopes, project: project.filter(Boolean).join("\n"), working: working.join("\n") };

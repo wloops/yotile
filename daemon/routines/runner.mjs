@@ -69,10 +69,11 @@ export function createT3Runner({ home, env = process.env, exec = runCommand, sco
       const modelSelection = { instanceId: execution.provider, model: execution.model,
         ...(execution.reasoningEffort && { options: [{ id: execution.provider === "claude" ? "effort" : "reasoningEffort", value: execution.reasoningEffort }] }) };
       const payload = { commandId: randomUUID(), threadId, projectId: project, title: "[Bot 定时] " + routine.name,
-        modelSelection, runtimeMode: "approval-required", interactionMode: "default", workspaceStrategy: { type: "root" },
+        modelSelection, runtimeMode: target.runtimeMode, interactionMode: "default", workspaceStrategy: { type: "root" },
         initialMessage: { messageId, text: prompt.slice(0, 120_000), attachments: [] } };
-      const result = await scopedRpc.call("orchestration.launchThread", payload, (send) => authorize(() => {
+      const result = await scopedRpc.call("orchestration.launchThread", payload, (send) => authorize((current) => {
         if (exactProject(target) !== project) fail(409, "T3 工作目录绑定在投递前变化");
+        if (current.runtimeMode !== target.runtimeMode) fail(409, "Bot 执行模式在投递前变化");
         accept({ threadId, messageId, projectId: project });
         send();
       }));

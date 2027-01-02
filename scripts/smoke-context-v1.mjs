@@ -247,6 +247,22 @@ test("project focus, explicit clears, unique incremental task and confirmation b
   assert.equal(resolveFocus(access.projects, "同名", {}).reason, "ambiguous");
 });
 
+test("routine continuations retain visible work clues without forcing clarification", async (t) => {
+  const { bot, prepare, project } = fixture(t);
+  const { p, write } = project("日报项目");
+  fs.writeFileSync(path.join(bot.dir, "STATE.md"), "# 工作态\n- 复核报告样式\n- 更新图例文字\n");
+  const local = await prepare({ query: "继续" });
+  assert.match(block(local, "working").text, /复核报告样式[\s\S]*更新图例文字/);
+  write("STATE.md", rows(...["复核表格", "核对摘要"].map(title => ({
+    id: randomUUID(), date, title, detail: "待处理", status: "active",
+  }))));
+  const scoped = await prepare({ query: "继续", signals: { primaryProjectId: p.id } });
+  assert.match(block(scoped, "working").text, /复核表格[\s\S]*核对摘要/);
+  assert.equal(scoped.context.diagnostics.focus.taskId, null);
+  for (const turn of [local, scoped, await prepare({ query: "好" })])
+    assert.doesNotMatch(block(turn, "working").text, /先询问|请先确认|确认任务后再执行/);
+});
+
 test("current and historical project facts, CJK + entity match, no duplicate resident evidence", async (t) => {
   const { prepare, project, bot } = fixture(t);
   const { write } = project("新品");

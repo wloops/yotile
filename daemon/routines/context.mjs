@@ -32,7 +32,7 @@ export function createRoutineContext({ root, directory, workspaceFor = (dir) => 
 
   function targetFor(botId, routine) {
     const dir = fs.realpathSync(directory(botId));
-    const { id, spaceId } = JSON.parse(readText(path.join(dir, "bot.json"), 2_000_000) ?? "null") ?? {};
+    const { id, spaceId, defaultRuntimeMode } = JSON.parse(readText(path.join(dir, "bot.json"), 2_000_000) ?? "null") ?? {};
     if (id !== botId) fail(409, "Bot 目录与身份不匹配");
     const scoped = projectFor(botId, routine.projectScope);
     const project = scoped?.project;
@@ -48,8 +48,9 @@ export function createRoutineContext({ root, directory, workspaceFor = (dir) => 
       scoped?.projects.map((row) => [row.id, row.spaceId, row.ownerBotId, row.ownerSpaceId, row.collaborators, row.permission, row.effectivePermission]), scoped?.resource?.key,
       ledger.map(({ sourceId, projectId }) => [sourceId, projectId]).sort()]));
     const { provider, model, reasoningEffort } = routine.execution;
+    const runtimeMode = scoped?.readOnly ? defaultRuntimeMode ?? "auto" : undefined;
     const fingerprint = sha256(JSON.stringify([scopeFingerprint, workspace, binding?.t3ProjectId, provider, model, reasoningEffort]));
-    return { dir, scoped, workspace, projectId: binding?.t3ProjectId ?? null, ledger, scopeFingerprint, fingerprint };
+    return { dir, scoped, workspace, projectId: binding?.t3ProjectId ?? null, ledger, scopeFingerprint, fingerprint, runtimeMode };
   }
 
   function buildPrompt(routine, target, triggerContext, botId) {

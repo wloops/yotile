@@ -1956,7 +1956,10 @@ test("V1 projects: recipient intersection and conflict/pause gates", async (t) =
 function assertBackgroundWork(instructions) {
   assert.match(instructions, /同任务追改先核实并续原线程.*只传增量/);
   assert.match(instructions, /不跳过仓库必跑项/);
-  assert.match(instructions, /高风险改动须独立评审/);
+  assert.match(instructions, /个人单用户场景中，在已有授权内直接推进/);
+  assert.match(instructions, /最多一轮独立评审，复验只核对首轮清单/);
+  assert.match(instructions, /核心功能故障优先止血/);
+  assert.doesNotMatch(instructions, /高风险改动须独立评审|另核授权/);
   assert.match(instructions, /\/bots\/playbooks\/dispatch/);
   assert.doesNotMatch(instructions, /每轮先重读/);
 }

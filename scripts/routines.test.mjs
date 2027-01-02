@@ -352,6 +352,32 @@ test("T3 uses exact workspaces, CLI receipts, true completion and guarded reuse"
   await assert.rejects(runner.deliver({ routine, target: { ...target, projectId: "bot-project" } }), { status: 409 });
 });
 
+test("read-only space routines use the Bot runtime mode or automatic review at T3 dispatch", async (t) => {
+  const f = fixture(t);
+  const { db } = sqlite(f);
+  t.after(() => db.close());
+  const workspace = f.directory(bot), spaceId = randomUUID();
+  const profile = path.join(workspace, "bot.json");
+  db.prepare("INSERT INTO projection_projects VALUES (?, ?, NULL, NULL)").run("bot-project", workspace);
+  const context = createRoutineContext({ ...f, projectStore: { visible: () => [] }, spaceStore: { readConfig: (id) => id === spaceId } });
+  const routine = editRoutine({ ...base, projectScope: { type: "space_read", spaceId } }, null, date);
+  const sent = [];
+  const runner = createT3Runner({ home: f.home, env: { YOTILE_ROUTINES_T3_BASE_DIR: path.join(f.home, "t3") },
+    scopedRpc: { async call(method, payload, guard) {
+      assert.equal(method, "orchestration.launchThread");
+      await guard(() => sent.push(payload.runtimeMode));
+      return { threadId: payload.threadId };
+    } },
+  });
+  for (const defaultRuntimeMode of [null, "approval-required", "full-access"]) {
+    json(profile, { id: bot, name: "fixture", spaceId, defaultRuntimeMode });
+    const target = context.targetFor(bot, routine);
+    assert.equal(target.scoped.readOnly, true);
+    await runner.deliver({ routine, target, prompt: "read-only summary", authorize: (fn) => fn(target), accept() {} });
+  }
+  assert.deepEqual(sent, ["auto", "approval-required", "full-access"]);
+});
+
 async function startDaemon(t, f, extras = {}) {
   const filename = path.join(path.dirname(f.root), "yotile.db");
   if (!fs.existsSync(filename)) {
