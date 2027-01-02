@@ -35,14 +35,19 @@ function fixture(t) {
   return { write, upstream, check: () => checkRepository(root) };
 }
 
-test("repository guard rejects new sync IO and accepts a legacy call or justified exception", (t) => {
+test("repository guard rejects inline sync IO waivers and accepts legacy calls and isolated workers", (t) => {
   const { write, check } = fixture(t);
   const legacy = 'fs.statSync("existing");';
   const file = "daemon/server.mjs";
   write("scripts/sync-io-baseline.json", JSON.stringify({ [file]: [ioFingerprint(legacy)] }));
   write(file, [legacy, legacy, 'db.prepare("VACUUM INTO ?").run(target);'].join("\n"));
   assert.deepEqual(check().errors.map(e => e.split(": new synchronous")[0]), [file + ":2", file + ":3"]);
-  write(file, legacy + '\nfs.readdirSync(folder); // yotile-allow-sync-io: dedicated worker\nawait fs.promises.stat(target);\n');
+  const call = 'fs.readdirSync(folder); // yotile-allow-sync-io: dedicated worker\n';
+  write(file, legacy + '\n' + call);
+  write("daemon/report-worker.mjs", call);
+  write("daemon/storage/snapshot-task.mjs", 'db.prepare("VACUUM INTO ?").run(target);\n');
+  assert.deepEqual(check().errors.map(e => e.split(": new synchronous")[0]), [file + ":2"]);
+  write(file, legacy + '\nawait fs.promises.stat(target);\n');
   assert.deepEqual(check().errors, []);
 });
 

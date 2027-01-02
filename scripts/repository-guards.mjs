@@ -8,10 +8,11 @@ import { pathToFileURL } from "node:url";
 const source = /\.(?:[cm]?[jt]sx?|py|sh|rs)$/;
 const testSource = /(?:^|\/)(?:fixtures?|__tests__|test|tests)\/|(?:^|\/)(?:smoke-|test-)|\.(?:spec|test)\./;
 const blocking = /\b(?:readdirSync|[lf]?statSync|readFileSync|writeFileSync|copyFileSync|cpSync|rmSync|globSync|f?datasyncSync|fsyncSync|spawnSync|execFileSync|execSync|VACUUM)\b/i;
+const isolatedEntry = /-(?:worker|task)\.mjs$/;
 const privatePath = /\/(?:Users|home)\/[\w.-]+|\b[A-Z]:[\\/]Users[\\/][\w.-]+/i;
 const uuid = /\b[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b/gi;
 const sentinel = /^(?:0{8}(?:-0{4}){3}-0{12}|f{8}(?:-f{4}){3}-f{12})$/i;
-const waiver = (line, rule) => new RegExp("// yotile-allow-" + rule + ": \\S").test(line);
+const literalIdWaiver = /\/\/ yotile-allow-literal-id: \S/;
 const production = (file) => source.test(file) && !testSource.test(file);
 export const ioFingerprint = (line) => createHash("sha256").update(line.trim()).digest("hex").slice(0, 16);
 export const isBlockingLine = (line) => blocking.test(line) && !/^\s*(?:\/\/|\/\*|\*)/.test(line);
@@ -22,17 +23,18 @@ export function checkRepository(root) {
   const errors = [], notes = [];
   function checkLiteral(file, line, number) {
     if (privatePath.test(line)) errors.push(file + ":" + number + ": personal home path; resolve it from the host at runtime");
-    if ([...line.matchAll(uuid)].some(([id]) => !sentinel.test(id)) && !waiver(line, "literal-id"))
+    if ([...line.matchAll(uuid)].some(([id]) => !sentinel.test(id)) && !literalIdWaiver.test(line))
       errors.push(file + ":" + number + ": fixed UUID; use configuration or move synthetic data to a fixture");
   }
   for (const file of new Set(files.split("\0"))) {
     if (!production(file) || !existsSync(path.join(root, file))) continue;
+    const checkSyncIO = file.startsWith("daemon/") && !isolatedEntry.test(file);
     const existing = [...(baseline[file] ?? [])];
     for (const [index, line] of readFileSync(path.join(root, file), "utf8").split("\n").entries()) {
       checkLiteral(file, line, index + 1);
-      if (!file.startsWith("daemon/") || !isBlockingLine(line) || waiver(line, "sync-io")) continue;
+      if (!checkSyncIO || !isBlockingLine(line)) continue;
       const match = existing.indexOf(ioFingerprint(line));
-      if (match < 0) errors.push(file + ":" + (index + 1) + ": new synchronous IO; use async IO or a worker, or add // yotile-allow-sync-io: <reason> for a justified exception");
+      if (match < 0) errors.push(file + ":" + (index + 1) + ": new synchronous IO; use async IO or move the work to an independent worker or child process");
       else existing.splice(match, 1);
     }
   }
