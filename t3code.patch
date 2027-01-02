@@ -799,7 +799,7 @@ index cc417922ae6c93ac7a36f31094b0a2e91450b634..50102aef9151a5c5380a8008e2ca6abf
  
        <SettingsSection id="diagnostics-section" title={gt`Diagnostics`}>
 diff --git a/apps/web/src/components/sidebar/SidebarChrome.tsx b/apps/web/src/components/sidebar/SidebarChrome.tsx
-index 8999090de9354118e5c4dac4ed22401ae9bfbf7c..519496a98e5ee546fc0ecf252762de4fc804e4e7 100644
+index 8999090de9354118e5c4dac4ed22401ae9bfbf7c..bf826faf522a0c3c262588e176a554cba01cedd5 100644
 --- a/apps/web/src/components/sidebar/SidebarChrome.tsx
 +++ b/apps/web/src/components/sidebar/SidebarChrome.tsx
 @@ -25,7 +25,7 @@ import { primaryServerKeybindingsAtom } from "../../state/server";
@@ -825,7 +825,7 @@ index 8999090de9354118e5c4dac4ed22401ae9bfbf7c..519496a98e5ee546fc0ecf252762de4f
        className={cn(
          "relative z-10 ml-[var(--workspace-titlebar-content-left)] hidden h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset md:flex",
          onBackdrop ? "text-white" : "text-foreground",
-@@ -204,17 +204,14 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
+@@ -204,16 +204,14 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
  
  function SidebarBrandMark({ onBackdrop }: { onBackdrop: boolean }) {
    return (
@@ -837,20 +837,18 @@ index 8999090de9354118e5c4dac4ed22401ae9bfbf7c..519496a98e5ee546fc0ecf252762de4f
 -          onBackdrop ? "text-white/70" : "text-muted-foreground",
 -        )}
 -      >
--        {/* oxlint-disable-next-line t3code/no-untranslated-copy -- product wordmark */}
++    <span className="truncate text-sm font-medium tracking-tight">
++      <span className={cn("font-bold", onBackdrop ? "text-white" : "text-foreground")}>
++        {/* oxlint-disable-next-line t3code/no-untranslated-copy -- product wordmark */}
++        {"Yo"}
++      </span>
++      <span className={onBackdrop ? "text-white/70" : "text-muted-foreground"}>
+         {/* oxlint-disable-next-line t3code/no-untranslated-copy -- product wordmark */}
 -        {"Code"}
--      </span>
-+    <span
-+      className={cn(
-+        "truncate text-sm font-medium tracking-tight",
-+        onBackdrop ? "text-white" : "text-foreground",
-+      )}
-+    >
-+      {/* oxlint-disable-next-line t3code/no-untranslated-copy -- product wordmark */}
-+      {"Yotile"}
++        {"tile"}
+       </span>
      </span>
    );
- }
 diff --git a/apps/web/src/homeDraft.ts b/apps/web/src/homeDraft.ts
 index 1d4c5ddd7be70ac922645dba4df0ff3d4ad68817..c81265758a00a58c4311adc67139d94847c4eae8 100644
 --- a/apps/web/src/homeDraft.ts
