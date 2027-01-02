@@ -8,6 +8,7 @@ import "./smoke-migration-ops.mjs";
 import "./smoke-memory-live-preview.mjs";
 import "./smoke-context-v1.mjs";
 import "./test-delivery-v1.mjs";
+import "./test-repository-guards.mjs";
 import { cleanupEvidenceFixture } from "./test-cleanup-evidence.mjs";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
