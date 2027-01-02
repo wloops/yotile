@@ -63,6 +63,7 @@ jobs:
           GIT_CONFIG_VALUE_0: 'false'
         run: >-
           node --test
+          scripts/verify-fast.mjs
           scripts/smoke-daemon.mjs
           scripts/test-storage-v2.mjs
           scripts/test-hub-v2.mjs

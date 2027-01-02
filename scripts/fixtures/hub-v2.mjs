@@ -74,16 +74,20 @@ async function call(url, method, pathname, body, headers = {}) {
 }
 const success = (result, status = 200) => { assert.equal(result.status, status, result.body?.error); return result.body; };
 
-async function pair(url, code) {
+async function pair(url, code, { headers = {}, challengeQuery = () => "" } = {}) {
   const keys = await webcrypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
   const key = Buffer.from(await webcrypto.subtle.exportKey("spki", keys.publicKey)).toString("base64");
-  const { id } = success(await call(url, "POST", code ? "/bots/device/pair" : "/bots/device/auto-pair", { key, ...(code && { code }) }), 201);
+  const { id } = success(await call(url, "POST", code ? "/bots/device/pair" : "/bots/device/auto-pair", { key, ...(code && { code }) }, headers), 201);
   return async (method, pathname, body, status = 200, endpoint = url) => {
-    const { nonce } = success(await call(endpoint, "GET", "/bots/device/challenge"));
+    const challenge = await call(endpoint, "GET", "/bots/device/challenge" + challengeQuery(method, pathname), undefined, headers);
+    const { nonce } = success(challenge);
+    if (headers.Origin) assert.equal(challenge.headers.get("access-control-allow-origin"), headers.Origin);
     const raw = body === undefined ? "" : JSON.stringify(body);
     const bytes = Buffer.from(JSON.stringify(["yotile-device-v1", id, nonce, method, pathname, hash(raw)]));
     const signature = Buffer.from(await webcrypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, keys.privateKey, bytes));
-    return success(await call(endpoint, method, pathname, body, { Authorization: "YotileDevice " + id + " " + nonce + " " + signature.toString("base64") }), status);
+    const response = await call(endpoint, method, pathname, body, { ...headers, Authorization: "YotileDevice " + id + " " + nonce + " " + signature.toString("base64") });
+    if (headers.Origin) assert.equal(response.headers.get("access-control-allow-origin"), headers.Origin);
+    return success(response, status);
   };
 }
 

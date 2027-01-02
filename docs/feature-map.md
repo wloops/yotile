@@ -1,0 +1,19 @@
+# Yotile feature map
+
+**Fast** runs from the repository root with Node 24 or 26: **node --test scripts/verify-fast.mjs**. It creates a private temporary Hub with a loopback port assigned by the OS. It uses a real temporary signing key and never connects to the installed daemon. Budget: 60 seconds total, 1 second per concurrent signed read including challenge and signing.
+
+| Journey | Entry | Prerequisites | Action | Observable result and time limit | Cleanup |
+| --- | --- | --- | --- | --- | --- |
+| Desktop connects to Bots | Device challenge → signed Bot list and device session | Fast fixture or installed Desktop and daemon | Fetch both local challenge variants, sign the list and session requests, and check desktop preflight | Challenges and signed reads return 200, preflight 204 with the exact Origin; foreign Origin 403. Each Fast HTTP request times out after 7 seconds. | Fast revokes the temporary identity and removes the fixture. UI reuses its existing pairing. |
+| Open a Bot and prepare a private turn | Bot conversation → **/bots/:id/turn** → **/bots/context/ack** | Paired client, bound ordinary thread in the Bot workspace | Fast creates a synthetic Bot and binding, requests V1 context, and acknowledges its receipt | 200, delivery ID and confirmed ACK, within the 7-second ceiling for each request. | The fixture removes the synthetic Bot, context ledger and binding. |
+| Bots stay responsive during a backup | **POST /bots/storage/snapshot** and concurrent signed reads | Fast Hub with local snapshot and backup destinations | Hold the real backup subprocess dispatch pending, issue nine reads, then complete the snapshot | Each signed read ≤1 second. Backup finishes within the request ceiling and writes a valid snapshot manifest. | Release the fixture gate even on failure; stop Hub and remove backups and snapshot with the fixture. |
+| Build corresponds to patched source | Prepared **t3code/** → frontend **dist/** | Pinned upstream checkout, applied patch, production build with source maps | Run Fast. If artifacts are stale, run **node setup.mjs** in an isolated checkout, then rerun | The patch reverse-applies in check mode, overlay source matches, and build maps contain the patched runtime TS/JS sources and selected overlay entries. No checkout is explicitly reported as skipped. These checks must fit within the Fast budget. | Fast only reads the checkout and dist. |
+| Existing Desktop shows Bots | T3 Code Desktop → existing window → Bots sidebar | Local daemon listening, existing pairing, matching Desktop build | Follow the UI steps below | Existing list populates and the challenge error is gone within 10 seconds of opening or refreshing the sidebar. | Leave the existing pairing and window in place. Reuse any existing test Bot without sending messages for connection checks. |
+
+## UI mode
+
+1. On the affected host, confirm the daemon listens on the desktop-configured loopback port. Request **/bots/device/challenge?local=1**, **/bots/device/challenge?preferLocal=1**, and **/bots** with **Origin: t3code://app**. Check status, CORS and elapsed time. Keep response bodies private.
+2. Inspect the already open T3 Code Desktop window on that host (for Mac, use its existing window via the available desktop or accessibility connection). Bring Bots into view and observe the list and error banner. Use ordinary refresh or reopen the sidebar if it has stale state. Record the host, build, visible result and time. API success alone does not establish UI recovery.
+3. For a conversation change, open an existing test Bot and exercise the affected path. A Fast turn prepares and acknowledges context; it does not send a native user message, invoke a model or prove the installed Desktop loaded that build.
+
+If the host UI cannot be observed, report that gap. Fast does not restart a production service or touch its pairing.

@@ -11,6 +11,8 @@ Start from a fresh checkout and use the tools listed in the [README](README.md).
 
 ## Daemon and verification
 
+Use the [feature map](docs/feature-map.md) and run **node --test scripts/verify-fast.mjs** for a quick check of signed desktop traffic, loopback responsiveness and local frontend build freshness.
+
 Use Node 24 or 26 for the daemon and script tests. Run this smoke test when changing daemon HTTP.
 
 ~~~sh
