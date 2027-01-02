@@ -1,0 +1,1 @@
+The desktop requests a device challenge with a local routing hint for reads and private turns. Agents handled the query string, while Hub and standalone matched the full URL and returned 404. The local challenge handler now matches the path before the query. The daemon smoke suite covers both hints, the plain request, desktop CORS preflight and rejection of a foreign origin.

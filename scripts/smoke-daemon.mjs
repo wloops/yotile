@@ -1964,6 +1964,27 @@ function assertBackgroundWork(instructions) {
   assert.match(instructions, /\/bots\/playbooks\/dispatch/);
   assert.doesNotMatch(instructions, /每轮先重读/);
 }
+test("desktop challenge accepts local hints on Hub and standalone", async (t) => {
+  const fixture = hubFixture(t);
+  const Origin = "t3code://app";
+  for (const mode of ["hub", "standalone"]) {
+    const host = await startSQLite(fixture, mode, mode);
+    for (const suffix of ["", "?local=1", "?preferLocal=1"]) {
+      const route = "/bots/device/challenge" + suffix;
+      const challenge = await callSQLite(host.url, "GET", route, undefined, { Origin });
+      assert.equal(challenge.status, 200, mode + " " + route);
+      assert.equal(challenge.headers.get("access-control-allow-origin"), Origin);
+      assert.match(challenge.body.nonce, /^[a-f0-9-]{36}$/);
+    }
+    const preflight = await callSQLite(host.url, "OPTIONS", "/bots/device/challenge?local=1", undefined, {
+      Origin, "Access-Control-Request-Method": "GET",
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get("access-control-allow-origin"), Origin);
+    assert.equal((await callSQLite(host.url, "GET", "/bots/device/challenge?local=1", undefined, { Origin: "https://example.invalid" })).status, 403);
+  }
+});
+
 test("Bot home and loopback API", { timeout: 20_000 }, async (t) => {
   const temp = await temporary(t);
   const root = path.join(temp, "bots");

@@ -1940,7 +1940,7 @@ async function handleRequest(req, res) {
       });
       return res.end();
     }
-    if (req.url === "/bots/device/challenge" && req.method === "GET")
+    if (req.method === "GET" && req.url.split("?", 1)[0] === "/bots/device/challenge")
       return json(200, { nonce: deviceIdentity.nonce(undefined, req[relayed] ?? null) });
     if (req.url === "/bots/device/pair" && req.method === "POST") {
       const body = await payload(req, 4096);
