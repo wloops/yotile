@@ -772,7 +772,7 @@ export function BotHeader({
               <PopoverPopup
                 align="start"
                 padding="none"
-                className="max-h-[70vh] w-76 max-w-[calc(100vw-1rem)] overflow-y-auto p-1"
+                className="w-76 max-w-[calc(100vw-1rem)] [&>[data-slot=popover-viewport]]:max-h-[min(70vh,var(--available-height))] [&>[data-slot=popover-viewport]]:p-1"
               >
                 {hasThreadFocus && (
                   <h2 className="px-2 py-1 text-xs font-medium text-muted-foreground">

@@ -40,10 +40,10 @@ export interface SessionTarget {
 }
 
 export function isSubordinateBotSession(
-  thread: Pick<EnvironmentThreadShell, "environmentId" | "id" | "lineage">,
+  thread: Pick<EnvironmentThreadShell, "environmentId" | "id" | "lineage" | "delegatedFrom">,
   delegatedUnderParent?: ReadonlySet<string>,
 ): boolean {
-  if (thread.lineage && !isListedThreadLineage(thread.lineage)) return true;
+  if (thread.delegatedFrom || (thread.lineage && !isListedThreadLineage(thread.lineage))) return true;
   return Boolean(
     delegatedUnderParent?.size &&
     delegatedUnderParent.has(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))),

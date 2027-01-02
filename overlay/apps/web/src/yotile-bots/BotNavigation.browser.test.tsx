@@ -1291,6 +1291,14 @@ it("restores unread, remembered, and recent conversations before the main chat",
 it("lists only top-level Bot sessions while preserving a child's breadcrumb, selection and remembered parent", async () => {
   const original = [...sessions];
   const children = subordinateSessions();
+  children.push({
+    ...shell(ThreadId.make("child-cross-device"), "跨设备委派任务"),
+    delegatedFrom: {
+      environmentId: EnvironmentId.make("remote"),
+      threadId: ThreadId.make("absent-parent"),
+      title: "远端父会话",
+    },
+  });
   delegatedUnderParent.add(scopedThreadKey(scopeThreadRef(env, children[3]!.id)));
   await replaceShells([
     shell(main, "Demo Bot"),
@@ -1330,6 +1338,45 @@ it("lists only top-level Bot sessions while preserving a child's breadcrumb, sel
   } finally {
     await replaceShells(original);
     delegatedUnderParent.clear();
+  }
+});
+
+it("scrolls a long Bot session menu in a single viewport", async () => {
+  const original = [...sessions];
+  const style = document.createElement("style");
+  style.textContent = appStyles;
+  document.head.append(style);
+  try {
+    await replaceShells([
+      shell(main, "Demo Bot"),
+      ...Array.from({ length: 50 }, (_, i) => shell(ThreadId.make("long-" + i), "会话 " + i)),
+    ]);
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <RouterProvider router={botNavigationRouter(ThreadId.make("long-0"))} />
+      </AppAtomRegistryProvider>,
+      { router: false },
+    );
+    await screen.getByRole("button", { name: "会话 0", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await expect.element(dialog).toBeVisible();
+    const popup = dialog.element() as HTMLElement;
+    const viewport = popup.querySelector<HTMLElement>('[data-slot="popover-viewport"]')!;
+    await expect.poll(() => getComputedStyle(viewport).overflowY).toBe("auto");
+    expect([popup, ...popup.querySelectorAll<HTMLElement>("*")].filter(
+      (element) => ["auto", "scroll"].includes(getComputedStyle(element).overflowY),
+    )).toEqual([viewport]);
+    expect(viewport.scrollHeight).toBeGreaterThan(viewport.clientHeight);
+    viewport.scrollTop = viewport.scrollHeight;
+    const rows = dialog.getByRole("button", { name: /^会话 \d+$/ }).elements();
+    expect(rows).toHaveLength(50);
+    const last = rows.at(-1)!;
+    expect(last.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+      viewport.getBoundingClientRect().bottom + 1,
+    );
+  } finally {
+    style.remove();
+    await replaceShells(original);
   }
 });
 
